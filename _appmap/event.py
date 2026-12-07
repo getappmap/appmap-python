@@ -213,16 +213,15 @@ class CallEvent(Event):
     __slots__ = ["_fn", "_fqfn", "static", "receiver", "parameters", "labels", "auxtype"]
 
     @staticmethod
-    def make(filterable):
+    def make(filterable, labels=None):
         """
         Return a factory for creating new CallEvents based on
         introspecting the given function.
         """
 
-        # Delete the labels so the app doesn't see them.
+        # Delete the labels set by appmap.labels so the app doesn't see them.
         fn = filterable.obj
-        labels = getattr(fn, "_appmap_labels", None)
-        if labels:
+        if getattr(fn, "_appmap_labels", None):
             del fn._appmap_labels
 
         return partial(CallEvent, filterable, labels=labels)

@@ -1,5 +1,5 @@
 from collections import defaultdict
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from .env import Env
 from .importer import Filterable
@@ -37,14 +37,10 @@ class LabelSet:
             for function in functions:
                 self.labels[function].append(label)
 
-    def apply(self, function: Filterable) -> Optional[List[Label]]:
-        """Searches the labelset for the function and applies any applicable labels.
-        Returns them."""
+    def get(self, function: Filterable) -> Optional[Tuple[Label, ...]]:
+        """Returns the labels defined for the function, if any."""
         applicable = self.labels.get(function.fqname, None)
-        if not applicable:
-            return None
-        labels(*applicable)(function.obj)
-        return applicable
+        return tuple(applicable) if applicable else None
 
     def __repr__(self):
         if not self.labels:

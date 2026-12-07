@@ -442,8 +442,7 @@ class MatcherFilter(Filter):
         wrapped = getattr(filterable.obj, "_appmap_instrumented", None)
         if not wrapped:
             logger.trace("  wrapping %s", filterable.fqname)
-            Config.current.labels.apply(filterable)
-            ret = instrument(filterable)
+            ret = instrument(filterable, Config.current.labels.get(filterable))
             if rule and rule.shallow:
                 setattr(ret, "_appmap_shallow", rule)
         else:

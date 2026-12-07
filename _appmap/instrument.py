@@ -120,14 +120,21 @@ def call_instrumented(f, instance, args, kwargs):
         raise
 
 
-def instrument(filterable):
-    """return an instrumented function"""
+def instrument(filterable, labels=None):
+    """
+    Return an instrumented function.
+
+    labels are the labels defined for the function in the configuration. If there are none, the
+    function's own (from appmap.labels) are used.
+    """
     logger.debug("hooking %s", filterable.fqname)
 
     # note this has to happen before CallEvent.make, which clears this attribute
-    has_labels = hasattr(filterable.obj, "_appmap_labels")
+    has_labels = labels is not None or hasattr(filterable.obj, "_appmap_labels")
+    if labels is None:
+        labels = getattr(filterable.obj, "_appmap_labels", None)
 
-    make_call_event = event.CallEvent.make(filterable)
+    make_call_event = event.CallEvent.make(filterable, labels)
     params = CallEvent.make_params(filterable)
 
     display_params = Env.current.display_params or (

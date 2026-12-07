@@ -1,0 +1,6 @@
+name: TestApp
+packages:
+- path: example_class
+labels:
+  class-method: example_class.ClassMethodMixin.class_method
+  bound-method: example_class.greet
