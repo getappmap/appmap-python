@@ -16,6 +16,7 @@ import requests
 
 import appmap
 from _appmap.env import Env
+from _appmap.importer import instrument_module
 
 from ..test.helpers import DictIncluding, HeadersIncluding
 from .normalize import normalize_appmap
@@ -135,6 +136,26 @@ class _TestRequestCapture:
         assert events[0].http_server_request["headers"] == HeadersIncluding(
             {"Accept": "application/json", "Accept-Language": "pl"}
         )
+
+    @staticmethod
+    def test_post_parsing_not_recorded(events, client, monkeypatch):
+        """Parsing the request body to capture its parameters isn't recorded as the app's calls."""
+        for name in ("dump", "dumps", "load", "loads"):
+            # Restore the uninstrumented functions afterwards.
+            monkeypatch.setattr(json, name, getattr(json, name))
+        # Instrument the json functions labeled by the presets.
+        instrument_module(json)
+
+        client.post("/test", json={"my_param": "example"})
+
+        # The parameters are captured before the request event is added, and the app only gets
+        # to handle the request after that.
+        (request_idx,) = [i for i, e in enumerate(events) if hasattr(e, "http_server_request")]
+        assert events[request_idx].message == [
+            DictIncluding({"name": "my_param", "class": "builtins.str", "value": "example"})
+        ]
+        parsing = ("load", "loads")
+        assert [e for e in events[:request_idx] if getattr(e, "method_id", None) in parsing] == []
 
     @staticmethod
     def test_get(events, client):

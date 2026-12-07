@@ -11,6 +11,7 @@ from _appmap.env import Env
 from _appmap.event import HttpServerRequestEvent
 from _appmap.fastapi import app as fastapi_remote
 from _appmap.importer import Filterable, FilterableFn, Importer
+from _appmap.instrument import recording_disabled
 from _appmap.metadata import Metadata
 from _appmap.utils import appmap_tls_context, values_dict
 from _appmap.web_framework import (
@@ -146,7 +147,10 @@ class Middleware(AppmapMiddleware, BaseHTTPMiddleware):
         # will be used when any code subsequently tries to access the body
         # in any way (e.g. Request.stream, Request.body, etc)
         try:
-            self._json = await request.json()
+            # Like the request parameters in before_request_hook, this parses the body for the
+            # agent, not for the app, so don't record the functions it calls (e.g. json.loads).
+            with recording_disabled():
+                self._json = await request.json()
             if not isinstance(self._json, dict):
                 # parseable, but not a JSON object
                 self._json = None
