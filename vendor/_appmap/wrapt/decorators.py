@@ -3,56 +3,29 @@ as well as some commonly used decorators.
 
 """
 
-import sys
-
-PY2 = sys.version_info[0] == 2
-
-if PY2:
-    string_types = basestring,
-
-    def exec_(_code_, _globs_=None, _locs_=None):
-        """Execute code in a namespace."""
-        if _globs_ is None:
-            frame = sys._getframe(1)
-            _globs_ = frame.f_globals
-            if _locs_ is None:
-                _locs_ = frame.f_locals
-            del frame
-        elif _locs_ is None:
-            _locs_ = _globs_
-        exec("""exec _code_ in _globs_, _locs_""")
-
-else:
-    string_types = str,
-
-    import builtins
-
-    exec_ = getattr(builtins, "exec")
-    del builtins
-
 from functools import partial
-from inspect import isclass
-from threading import Lock, RLock
+from inspect import isclass, signature
 
+from .__wrapt__ import (
+    BaseObjectProxy,
+    BoundFunctionWrapper,
+    CallableObjectProxy,
+    FunctionWrapper,
+)
 from .arguments import formatargspec
-
-try:
-    from inspect import signature
-except ImportError:
-    pass
-
-from .wrappers import (FunctionWrapper, BoundFunctionWrapper, ObjectProxy,
-    CallableObjectProxy)
 
 # Adapter wrapper for the wrapped function which will overlay certain
 # properties from the adapter function onto the wrapped function so that
-# functions such as inspect.getargspec(), inspect.getfullargspec(),
-# inspect.signature() and inspect.getsource() return the correct results
-# one would expect.
+# functions such as inspect.getfullargspec(), inspect.signature() and
+# inspect.getsource() return the correct results one would expect.
+
 
 class _AdapterFunctionCode(CallableObjectProxy):
 
     def __init__(self, wrapped_code, adapter_code):
+        # Explicit class in super() is used because the proxy overrides
+        # __class__ and MRO-related methods to delegate to the wrapped
+        # object, which can interfere with bare super().
         super(_AdapterFunctionCode, self).__init__(wrapped_code)
         self._self_adapter_code = adapter_code
 
@@ -76,16 +49,21 @@ class _AdapterFunctionCode(CallableObjectProxy):
     def co_varnames(self):
         return self._self_adapter_code.co_varnames
 
+
 class _AdapterFunctionSurrogate(CallableObjectProxy):
 
     def __init__(self, wrapped, adapter):
+        # Explicit class in super() is used because the proxy overrides
+        # __class__ and MRO-related methods to delegate to the wrapped
+        # object, which can interfere with bare super().
         super(_AdapterFunctionSurrogate, self).__init__(wrapped)
         self._self_adapter = adapter
 
     @property
     def __code__(self):
-        return _AdapterFunctionCode(self.__wrapped__.__code__,
-                self._self_adapter.__code__)
+        return _AdapterFunctionCode(
+            self.__wrapped__.__code__, self._self_adapter.__code__
+        )
 
     @property
     def __defaults__(self):
@@ -97,41 +75,33 @@ class _AdapterFunctionSurrogate(CallableObjectProxy):
 
     @property
     def __signature__(self):
-        if 'signature' not in globals():
-            return self._self_adapter.__signature__
-        else:
-            return signature(self._self_adapter)
+        return signature(self._self_adapter)
 
-    if PY2:
-        func_code = __code__
-        func_defaults = __defaults__
 
-class _BoundAdapterWrapper(BoundFunctionWrapper):
+class _BoundAdapterFunctionWrapper(BoundFunctionWrapper):
 
     @property
     def __func__(self):
-        return _AdapterFunctionSurrogate(self.__wrapped__.__func__,
-                self._self_parent._self_adapter)
+        return _AdapterFunctionSurrogate(
+            self.__wrapped__.__func__, self._self_parent._self_adapter
+        )
 
     @property
     def __signature__(self):
-        if 'signature' not in globals():
-            return self.__wrapped__.__signature__
-        else:
-            return signature(self._self_parent._self_adapter)
+        return signature(self._self_parent._self_adapter)
 
-    if PY2:
-        im_func = __func__
 
-class AdapterWrapper(FunctionWrapper):
+class _AdapterFunctionWrapper(FunctionWrapper):
 
-    __bound_function_wrapper__ = _BoundAdapterWrapper
+    __bound_function_wrapper__ = _BoundAdapterFunctionWrapper
 
     def __init__(self, *args, **kwargs):
-        adapter = kwargs.pop('adapter')
-        super(AdapterWrapper, self).__init__(*args, **kwargs)
-        self._self_surrogate = _AdapterFunctionSurrogate(
-                self.__wrapped__, adapter)
+        adapter = kwargs.pop("adapter")
+        # Explicit class in super() is used because the proxy overrides
+        # __class__ and MRO-related methods to delegate to the wrapped
+        # object, which can interfere with bare super().
+        super(_AdapterFunctionWrapper, self).__init__(*args, **kwargs)
+        self._self_surrogate = _AdapterFunctionSurrogate(self.__wrapped__, adapter)
         self._self_adapter = adapter
 
     @property
@@ -146,26 +116,27 @@ class AdapterWrapper(FunctionWrapper):
     def __kwdefaults__(self):
         return self._self_surrogate.__kwdefaults__
 
-    if PY2:
-        func_code = __code__
-        func_defaults = __defaults__
-
     @property
     def __signature__(self):
         return self._self_surrogate.__signature__
 
-class AdapterFactory(object):
+
+class AdapterFactory:
     def __call__(self, wrapped):
         raise NotImplementedError()
 
-class DelegatedAdapterFactory(AdapterFactory):
+
+class _DelegatedAdapterFactory(AdapterFactory):
     def __init__(self, factory):
-        super(DelegatedAdapterFactory, self).__init__()
+        # Explicit class in super() for consistency with proxy subclasses.
+        super(_DelegatedAdapterFactory, self).__init__()
         self.factory = factory
+
     def __call__(self, wrapped):
         return self.factory(wrapped)
 
-adapter_factory = DelegatedAdapterFactory
+
+adapter_factory = _DelegatedAdapterFactory
 
 # Decorator for creating other decorators. This decorator and the
 # wrappers which they use are designed to properly preserve any name
@@ -174,39 +145,50 @@ adapter_factory = DelegatedAdapterFactory
 # function so the wrapper is effectively indistinguishable from the
 # original wrapped function.
 
-def decorator(wrapper=None, enabled=None, adapter=None, proxy=FunctionWrapper):
-    # The decorator should be supplied with a single positional argument
-    # which is the wrapper function to be used to implement the
-    # decorator. This may be preceded by a step whereby the keyword
-    # arguments are supplied to customise the behaviour of the
-    # decorator. The 'adapter' argument is used to optionally denote a
-    # separate function which is notionally used by an adapter
-    # decorator. In that case parts of the function '__code__' and
-    # '__defaults__' attributes are used from the adapter function
-    # rather than those of the wrapped function. This allows for the
-    # argument specification from inspect.getfullargspec() and similar
-    # functions to be overridden with a prototype for a different
-    # function than what was wrapped. The 'enabled' argument provides a
-    # way to enable/disable the use of the decorator. If the type of
-    # 'enabled' is a boolean, then it is evaluated immediately and the
-    # wrapper not even applied if it is False. If not a boolean, it will
-    # be evaluated when the wrapper is called for an unbound wrapper,
-    # and when binding occurs for a bound wrapper. When being evaluated,
-    # if 'enabled' is callable it will be called to obtain the value to
-    # be checked. If False, the wrapper will not be called and instead
-    # the original wrapped function will be called directly instead.
-    # The 'proxy' argument provides a way of passing a custom version of
-    # the FunctionWrapper class used in decorating the function.
+
+def decorator(wrapper=None, /, *, enabled=None, adapter=None, proxy=FunctionWrapper):
+    """
+    The decorator should be supplied with a single positional argument
+    which is the `wrapper` function to be used to implement the
+    decorator. This may be preceded by a step whereby the keyword
+    arguments are supplied to customise the behaviour of the
+    decorator. The `adapter` argument is used to optionally denote a
+    separate function which is notionally used by an adapter
+    decorator. In that case parts of the function `__code__` and
+    `__defaults__` attributes are used from the adapter function
+    rather than those of the wrapped function. This allows for the
+    argument specification from `inspect.getfullargspec()` and similar
+    functions to be overridden with a prototype for a different
+    function than what was wrapped. The `enabled` argument provides a
+    way to enable/disable the use of the decorator. If the type of
+    `enabled` is a boolean, then it is evaluated immediately and the
+    wrapper not even applied if it is `False`. If not a boolean, it will
+    be evaluated when the wrapper is called for an unbound wrapper,
+    and when binding occurs for a bound wrapper. When being evaluated,
+    if `enabled` is callable it will be called to obtain the value to
+    be checked. If `False`, the wrapper will not be called and instead
+    the original wrapped function will be called directly instead.
+    The `proxy` argument provides a way of passing a custom version of
+    the `FunctionWrapper` class used in decorating the function.
+    """
 
     if wrapper is not None:
         # Helper function for creating wrapper of the appropriate
         # time when we need it down below.
 
         def _build(wrapped, wrapper, enabled=None, adapter=None):
-            if adapter:
-                if isinstance(adapter, AdapterFactory):
-                    adapter = adapter(wrapped)
+            # Where the adapter is a factory, call it to obtain the actual
+            # adapter before testing whether an adapter was supplied at
+            # all. The factory check is done first and by type, rather
+            # than relying on the truth value of the adapter, as a factory
+            # instance may evaluate as false if it defines `__bool__()` or
+            # `__len__()`. A factory which returns `None` or some other
+            # false value is treated as there being no adapter.
 
+            if isinstance(adapter, AdapterFactory):
+                adapter = adapter(wrapped)
+
+            if adapter:
                 if not callable(adapter):
                     ns = {}
 
@@ -220,14 +202,14 @@ def decorator(wrapper=None, enabled=None, adapter=None, proxy=FunctionWrapper):
 
                     annotations = {}
 
-                    if not isinstance(adapter, string_types):
+                    if not isinstance(adapter, str):
                         if len(adapter) == 7:
                             annotations = adapter[-1]
                             adapter = adapter[:-1]
                         adapter = formatargspec(*adapter)
 
-                    exec_('def adapter{}: pass'.format(adapter), ns, ns)
-                    adapter = ns['adapter']
+                    exec(f"def adapter{adapter}: pass", ns, ns)
+                    adapter = ns["adapter"]
 
                     # Override the annotations for the manufactured
                     # adapter function so they match the original
@@ -236,8 +218,9 @@ def decorator(wrapper=None, enabled=None, adapter=None, proxy=FunctionWrapper):
                     if annotations:
                         adapter.__annotations__ = annotations
 
-                return AdapterWrapper(wrapped=wrapped, wrapper=wrapper,
-                        enabled=enabled, adapter=adapter)
+                return _AdapterFunctionWrapper(
+                    wrapped=wrapped, wrapper=wrapper, enabled=enabled, adapter=adapter
+                )
 
             return proxy(wrapped=wrapped, wrapper=wrapper, enabled=enabled)
 
@@ -253,7 +236,7 @@ def decorator(wrapper=None, enabled=None, adapter=None, proxy=FunctionWrapper):
             # to a class type.
             #
             #     @decorator
-            #     class mydecoratorclass(object):
+            #     class mydecoratorclass:
             #         def __init__(self, arg=None):
             #             self.arg = arg
             #         def __call__(self, wrapped, instance, args, kwargs):
@@ -297,8 +280,7 @@ def decorator(wrapper=None, enabled=None, adapter=None, proxy=FunctionWrapper):
 
                     # Finally build the wrapper itself and return it.
 
-                    return _build(target_wrapped, target_wrapper,
-                            _enabled, adapter)
+                    return _build(target_wrapped, target_wrapper, _enabled, adapter)
 
                 return _capture
 
@@ -328,7 +310,7 @@ def decorator(wrapper=None, enabled=None, adapter=None, proxy=FunctionWrapper):
                     # as the decorator wrapper function.
                     #
                     #     @decorator
-                    #     class mydecoratorclass(object):
+                    #     class mydecoratorclass:
                     #         def __init__(self, arg=None):
                     #             self.arg = arg
                     #         def __call__(self, wrapped, instance,
@@ -368,7 +350,7 @@ def decorator(wrapper=None, enabled=None, adapter=None, proxy=FunctionWrapper):
                     # In this case the decorator was applied to a class
                     # method.
                     #
-                    #     class myclass(object):
+                    #     class myclass:
                     #         @decorator
                     #         @classmethod
                     #         def decoratorclassmethod(cls, wrapped,
@@ -393,7 +375,7 @@ def decorator(wrapper=None, enabled=None, adapter=None, proxy=FunctionWrapper):
                     # In this case the decorator was applied to an instance
                     # method.
                     #
-                    #     class myclass(object):
+                    #     class myclass:
                     #         @decorator
                     #         def decoratorclassmethod(self, wrapped,
                     #                 instance, args, kwargs):
@@ -432,110 +414,75 @@ def decorator(wrapper=None, enabled=None, adapter=None, proxy=FunctionWrapper):
         # decorator again wrapped in a partial using the collected
         # arguments.
 
-        return partial(decorator, enabled=enabled, adapter=adapter,
-                proxy=proxy)
+        return partial(decorator, enabled=enabled, adapter=adapter, proxy=proxy)
 
-# Decorator for implementing thread synchronization. It can be used as a
-# decorator, in which case the synchronization context is determined by
-# what type of function is wrapped, or it can also be used as a context
-# manager, where the user needs to supply the correct synchronization
-# context. It is also possible to supply an object which appears to be a
-# synchronization primitive of some sort, by virtue of having release()
-# and acquire() methods. In that case that will be used directly as the
-# synchronization primitive without creating a separate lock against the
-# derived or supplied context.
 
-def synchronized(wrapped):
-    # Determine if being passed an object which is a synchronization
-    # primitive. We can't check by type for Lock, RLock, Semaphore etc,
-    # as the means of creating them isn't the type. Therefore use the
-    # existence of acquire() and release() methods. This is more
-    # extensible anyway as it allows custom synchronization mechanisms.
+# Descriptor decorator for automatically binding state to a wrapper.
+# When applied to a method decorated with function_wrapper or decorator,
+# it intercepts descriptor access so that when the method is accessed
+# via an instance, the instance is automatically attached to the
+# resulting wrapper using __self_setattr__. This is useful when you
+# want the wrapper to carry a reference back to the object that owns
+# the wrapper factory method, making state accessible through the
+# decorated function without manual setup.
 
-    if hasattr(wrapped, 'acquire') and hasattr(wrapped, 'release'):
-        # We remember what the original lock is and then return a new
-        # decorator which accesses and locks it. When returning the new
-        # decorator we wrap it with an object proxy so we can override
-        # the context manager methods in case it is being used to wrap
-        # synchronized statements with a 'with' statement.
 
-        lock = wrapped
+class _StateBindingWrapper(BaseObjectProxy):
+    """A descriptor decorator that binds the owner instance to wrappers
+    produced by a wrapper factory method.
 
-        @decorator
-        def _synchronized(wrapped, instance, args, kwargs):
-            # Execute the wrapped function while the original supplied
-            # lock is held.
+    When applied on top of a method decorated with ``function_wrapper``
+    or ``decorator``, it intercepts the descriptor ``__get__`` so that
+    when the method is accessed through an instance, the owner instance
+    is automatically attached as an attribute on the resulting wrapper
+    via ``__self_setattr__``.
 
-            with lock:
-                return wrapped(*args, **kwargs)
+    The *name* keyword argument controls the attribute name under which
+    the owner instance is stored on the wrapper (default ``"state"``).
+    """
 
-        class _PartialDecorator(CallableObjectProxy):
+    def __init__(self, *, name="state"):
+        # Initialise the proxy with a placeholder. The actual wrapper
+        # factory is set later when __call__ is invoked as a decorator.
 
-            def __enter__(self):
-                lock.acquire()
-                return lock
+        super().__init__(None)
 
-            def __exit__(self, *args):
-                lock.release()
+        self._self_attr_name = name
 
-        return _PartialDecorator(wrapped=_synchronized)
+    def __call__(self, wrapper_factory):
+        # Called when used as a decorator, receiving the wrapper factory
+        # (the function_wrapper or decorator-decorated method) to wrap.
 
-    # Following only apply when the lock is being created automatically
-    # based on the context of what was supplied. In this case we supply
-    # a final decorator, but need to use FunctionWrapper directly as we
-    # want to derive from it to add context manager methods in case it is
-    # being used to wrap synchronized statements with a 'with' statement.
+        self.__wrapped__ = wrapper_factory
 
-    def _synchronized_lock(context):
-        # Attempt to retrieve the lock for the specific context.
+        return self
 
-        lock = vars(context).get('_synchronized_lock', None)
+    def __get__(self, instance, owner):
+        # When accessed via the class rather than an instance, return
+        # the descriptor itself unchanged. This preserves introspection
+        # of the underlying wrapper factory via the object proxy.
 
-        if lock is None:
-            # There is no existing lock defined for the context we
-            # are dealing with so we need to create one. This needs
-            # to be done in a way to guarantee there is only one
-            # created, even if multiple threads try and create it at
-            # the same time. We can't always use the setdefault()
-            # method on the __dict__ for the context. This is the
-            # case where the context is a class, as __dict__ is
-            # actually a dictproxy. What we therefore do is use a
-            # meta lock on this wrapper itself, to control the
-            # creation and assignment of the lock attribute against
-            # the context.
+        if instance is None:
+            return self
 
-            with synchronized._synchronized_meta_lock:
-                # We need to check again for whether the lock we want
-                # exists in case two threads were trying to create it
-                # at the same time and were competing to create the
-                # meta lock.
+        # Bind the underlying wrapper factory to the instance so it
+        # receives the correct self/cls when called.
 
-                lock = vars(context).get('_synchronized_lock', None)
+        wrapper_factory = self.__wrapped__.__get__(instance, owner)
 
-                if lock is None:
-                    lock = RLock()
-                    setattr(context, '_synchronized_lock', lock)
+        name = self._self_attr_name
 
-        return lock
+        def _bind(func):
+            wrapper = wrapper_factory(func)
 
-    def _synchronized_wrapper(wrapped, instance, args, kwargs):
-        # Execute the wrapped function while the lock for the
-        # desired context is held. If instance is None then the
-        # wrapped function is used as the context.
+            # Attach the owner instance to the wrapper so it can be
+            # accessed as an attribute of the decorated function.
 
-        with _synchronized_lock(instance if instance is not None else wrapped):
-            return wrapped(*args, **kwargs)
+            wrapper.__self_setattr__(name, instance)
 
-    class _FinalDecorator(FunctionWrapper):
+            return wrapper
 
-        def __enter__(self):
-            self._self_lock = _synchronized_lock(self.__wrapped__)
-            self._self_lock.acquire()
-            return self._self_lock
+        return _bind
 
-        def __exit__(self, *args):
-            self._self_lock.release()
 
-    return _FinalDecorator(wrapped=wrapped, wrapper=_synchronized_wrapper)
-
-synchronized._synchronized_meta_lock = Lock()
+bind_state_to_wrapper = _StateBindingWrapper

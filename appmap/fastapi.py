@@ -6,7 +6,7 @@ from urllib.parse import urlunparse
 import fastapi
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from _appmap import utils, wrapt
+from _appmap import utils, wrappers, wrapt
 from _appmap.env import Env
 from _appmap.event import HttpServerRequestEvent
 from _appmap.fastapi import app as fastapi_remote
@@ -39,7 +39,7 @@ def _add_api_route(wrapped, _, args, kwargs):
     instrumented_fn = Importer.instrument_function(fqn.fn_name, filterable_fn)
 
     if instrumented_fn != filterable_fn.obj:
-        instrumented_fn = wrapt.FunctionWrapper(fn, instrumented_fn)
+        instrumented_fn = wrappers.InstrumentedFunction(fn, instrumented_fn)
     wrapped(args[0], instrumented_fn, **kwargs)
 
 

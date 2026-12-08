@@ -7,7 +7,7 @@ from collections import namedtuple
 from collections.abc import MutableSequence
 from functools import reduce
 
-from _appmap import wrapt
+from _appmap import wrappers, wrapt
 
 from .env import Env
 from .utils import FnType, Scope
@@ -213,8 +213,7 @@ class Importer:
                 filterableFn = FilterableFn(filterable, fn_name, fn, static_fn)
                 new_fn = cls.instrument_function(fn_name, filterableFn, selected_functions)
                 if new_fn != fn:
-                    fw = wrapt.wrap_function_wrapper(filterable.obj, fn_name, new_fn)
-                    fw._appmap_instrumented = True  # pylint: disable=protected-access
+                    wrappers.wrap(filterable.obj, fn_name, new_fn)
 
             # Now that we've instrumented all the functions, go through the properties and update
             # them
@@ -228,10 +227,7 @@ class Importer:
                         continue
                     new_fn = cls.instrument_function(prop_name, filterableFn, selected_functions)
                     if new_fn != fn:
-                        new_fn = wrapt.FunctionWrapper(fn, new_fn)
-                        # Set _appmap_instrumented on the FunctionWrapper, not on the wrapped
-                        # function.
-                        new_fn._appmap_instrumented = True  # pylint: disable=protected-access
+                        new_fn = wrappers.InstrumentedFunction(fn, new_fn)
 
                     instrumented_fns[k] = new_fn
                 if len(instrumented_fns) > 0:

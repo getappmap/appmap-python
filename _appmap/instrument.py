@@ -140,6 +140,9 @@ def instrument(filterable):
     #
     # Going forward, we should consider how to make this more general.
     def instrumented_fn(wrapped, instance, args, kwargs):
+        if not Recorder.get_enabled():
+            # Most calls happen when nothing is recording, so make them cheap.
+            return wrapped(*args, **kwargs)
         with saved_shallow_rule():
             f = _InstrumentedFn(
                 wrapped, filterable.fntype, instrumented_fn, make_call_event, params,
