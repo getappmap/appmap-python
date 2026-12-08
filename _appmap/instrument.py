@@ -124,15 +124,16 @@ def instrument(filterable, labels=None):
     """
     Return an instrumented function.
 
-    labels are the labels defined for the function in the configuration. If there are none, the
-    function's own (from appmap.labels) are used.
+    labels are the labels defined for the function in the configuration. They're added to the
+    function's own (from appmap.labels).
     """
     logger.debug("hooking %s", filterable.fqname)
 
     # note this has to happen before CallEvent.make, which clears this attribute
-    has_labels = labels is not None or hasattr(filterable.obj, "_appmap_labels")
-    if labels is None:
-        labels = getattr(filterable.obj, "_appmap_labels", None)
+    own_labels = getattr(filterable.obj, "_appmap_labels", None)
+    has_labels = labels is not None or own_labels is not None
+    # Without duplicates, in order
+    labels = tuple(dict.fromkeys((*(own_labels or ()), *(labels or ())))) or None
 
     make_call_event = event.CallEvent.make(filterable, labels)
     params = CallEvent.make_params(filterable)

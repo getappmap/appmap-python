@@ -4,3 +4,5 @@ packages:
 labels:
   class-method: example_class.ClassMethodMixin.class_method
   bound-method: example_class.greet
+  # in addition to the labels from appmap.labels
+  config-label: example_class.ExampleClass.labeled_method

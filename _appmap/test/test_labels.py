@@ -69,6 +69,17 @@ class TestLabels:
         labels = {e.method_id: e.labels for e in r.events if e.event == "call"}
         assert labels == {"class_method": ("class-method",), "greet": ("bound-method",)}
 
+    @pytest.mark.appmap_enabled(config="appmap-labels.yml")
+    def test_configured_labels_added_to_own(self):
+        """Labels from appmap.yml are added to those from appmap.labels, not instead of them."""
+        r = appmap.Recording()
+        with r:
+            import example_class  # pylint: disable=import-error,import-outside-toplevel
+
+            example_class.ExampleClass().labeled_method()
+
+        assert r.events[0].labels == ("super", "important", "config-label")
+
     @pytest.mark.appmap_enabled(config="appmap-no-pyyaml.yml")
     def test_labeled_function_recorded_without_package(self):
         """A labeled function is recorded even when its package is not in the config."""
