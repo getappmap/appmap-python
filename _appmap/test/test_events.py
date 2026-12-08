@@ -159,6 +159,41 @@ class TestEvents:
         # Parameter value should be the opaque object string
         assert "object at" in call_event.parameters[0]["value"]
 
+    @pytest.mark.appmap_enabled(env={"APPMAP_DISPLAY_PARAMS": "true"})
+    def test_module_bound_method_params(self):
+        """A module function that's a bound method doesn't record what it's bound to as an
+        argument."""
+        r = appmap.Recording()
+        with r:
+            import example_class  # pylint: disable=import-outside-toplevel
+
+            example_class.greet("Bob")
+
+        call_event = r.events[0]
+        assert call_event.method_id == "greet"
+        assert call_event.receiver is None
+        assert [(p["name"], p["value"]) for p in call_event.parameters] == [("name", "Bob")]
+
+    @pytest.mark.appmap_enabled(env={"APPMAP_DISPLAY_PARAMS": "true"})
+    def test_module_function_assigned_to_class_params(self):
+        """A module function made a method of a class after it was instrumented records the
+        instance it's called on as its first argument."""
+        import example_class  # pylint: disable=import-outside-toplevel
+
+        class Consumer:
+            handler = example_class.handler
+
+        r = appmap.Recording()
+        with r:
+            Consumer().handler("Bob")
+
+        call_event = r.events[0]
+        assert call_event.method_id == "handler"
+        assert [(p["name"], p["class"]) for p in call_event.parameters] == [
+            ("self", f"{__name__}.{Consumer.__qualname__}"),
+            ("name", "builtins.str"),
+        ]
+
     @pytest.mark.appmap_enabled(env={"APPMAP_DISPLAY_PARAMS": "labeled"})
     def test_unlabeled_params_not_displayed(self):
         """When display_params is 'labeled', unlabeled functions should NOT

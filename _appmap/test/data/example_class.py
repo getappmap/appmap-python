@@ -121,3 +121,16 @@ class ExampleClass(Super, ClassMethodMixin):
 
 def modfunc():
     return "Hello world!"
+
+
+class _Greeter:
+    def greet(self, name):
+        return f"Hello {name}!"
+
+
+# A module function that's really a bound method, as e.g. random.choice is.
+greet = _Greeter().greet
+
+
+def handler(self, name):
+    return f"{type(self).__name__} handles {name}"
