@@ -1,6 +1,7 @@
 """
 Test event functionality
 """
+import gc
 import re
 from functools import partial
 from queue import Queue
@@ -9,7 +10,8 @@ from threading import Thread
 import pytest
 
 import appmap
-from _appmap.event import _EventIds
+from _appmap import generation
+from _appmap.event import CallEvent, _EventIds
 
 
 # pylint: disable=import-error
@@ -207,6 +209,33 @@ class TestEvents:
         call_event = r.events[0]
         # Parameter value should be the opaque object string
         assert "object at" in call_event.parameters[0]["value"]
+
+    def test_events_freed(self):
+        """Events aren't kept alive after the next recording starts."""
+
+        def live_calls():
+            gc.collect()
+            return sum(
+                1
+                for o in gc.get_objects()
+                if type(o) is CallEvent and o.method_id == "instance_method"
+            )
+
+        from example_class import ExampleClass  # pylint: disable=import-outside-toplevel
+
+        before = live_calls()
+        r = appmap.Recording()
+        with r:
+            for _ in range(10):
+                ExampleClass().instance_method()
+        generation.dump(r)
+        assert live_calls() == before + 10
+        del r
+
+        # The recorder keeps the events until the next recording starts.
+        with appmap.Recording():
+            pass
+        assert live_calls() == before
 
     # There should be an exception return event generated even when the raised exception is a
     # BaseException.

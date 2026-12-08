@@ -3,9 +3,10 @@ import inspect
 import logging
 import operator
 import threading
-from functools import lru_cache, partial
+from functools import cached_property, partial
 from inspect import Parameter, Signature
 from itertools import chain
+from typing import TYPE_CHECKING, Optional, Tuple
 
 from .env import Env
 from .recorder import Recorder
@@ -17,6 +18,9 @@ from .utils import (
     fqname,
     get_function_location,
 )
+
+if TYPE_CHECKING:
+    from .importer import FilterableFn
 
 logger = Env.current.getLogger(__name__)
 
@@ -208,9 +212,62 @@ def _get_name_parts(filterable):
             qualname = getattr(fn.__class__, "__name__", "unknown")
     return modname, qualname
 
+
+class FunctionInfo:
+    """
+    What's recorded about an instrumented function, rather than about a call to it: its name,
+    location, labels, and so on. It's the same for all the calls, so it's worked out once and
+    shared by their events.
+    """
+
+    def __init__(self, filterable: "FilterableFn", labels: Optional[Tuple[str, ...]]):
+        self._fn = filterable.obj
+        modname, qualname = _get_name_parts(filterable)
+        self.fqfn = FqFnName(modname, qualname)
+        self.fntype = filterable.fntype
+        self.static = self.fntype in FnType.STATIC | FnType.CLASS | FnType.MODULE
+        self.labels = labels
+        self.auxtype = None
+        if self.fntype & FnType.GET:
+            self.auxtype = "get"
+        elif self.fntype & FnType.SET:
+            self.auxtype = "set"
+        elif self.fntype & FnType.DEL:
+            self.auxtype = "del"
+
+    @property
+    def defined_class(self) -> str:
+        return self.fqfn.fqclass
+
+    @cached_property
+    def method_id(self) -> str:
+        ret = self.fqfn.fqfn[1]
+        if self.auxtype is not None:
+            ret = f"{ret} ({self.auxtype})"
+        return ret
+
+    @cached_property
+    def location(self) -> Tuple[str, int]:
+        return get_function_location(self._fn)
+
+    @property
+    def path(self) -> str:
+        return self.location[0]
+
+    @property
+    def lineno(self) -> int:
+        return self.location[1]
+
+    @cached_property
+    def comment(self) -> Optional[str]:
+        comment = inspect.getdoc(self._fn)
+        if comment is None:
+            comment = inspect.getcomments(self._fn)
+        return comment
+
+
 class CallEvent(Event):
-    # pylint: disable=method-cache-max-size-none
-    __slots__ = ["_fn", "_fqfn", "static", "receiver", "parameters", "labels", "auxtype"]
+    __slots__ = ["_function", "receiver", "parameters"]
 
     @staticmethod
     def make(filterable, labels=None):
@@ -224,7 +281,7 @@ class CallEvent(Event):
         if getattr(fn, "_appmap_labels", None):
             del fn._appmap_labels
 
-        return partial(CallEvent, filterable, labels=labels)
+        return partial(CallEvent, FunctionInfo(filterable, labels))
 
     @staticmethod
     def make_params(filterable):
@@ -310,80 +367,57 @@ class CallEvent(Event):
             ret.append(p.to_dict(value, display_value=display_value))
         return ret
 
-    @property
-    @lru_cache(maxsize=None)
-    def function_name(self):
-        return self._fqfn.fqfn
-
-    @property
-    @lru_cache(maxsize=None)
-    def defined_class(self):
-        return self._fqfn.fqclass
-
-    @property
-    @lru_cache(maxsize=None)
-    def method_id(self):
-        ret = self._fqfn.fqfn[1]
-        if self.auxtype is not None:
-            ret = f"{ret} ({self.auxtype})"
-        return ret
-
-    @property
-    @lru_cache(maxsize=None)
-    def function_location(self):
-        return get_function_location(self._fn)
-
-    @property
-    @lru_cache(maxsize=None)
-    def path(self):
-        return self.function_location[0]
-
-    @property
-    @lru_cache(maxsize=None)
-    def lineno(self):
-        return self.function_location[1]
-
-    @property
-    @lru_cache(maxsize=None)
-    def comment(self):
-        comment = inspect.getdoc(self._fn)
-        if comment is None:
-            comment = inspect.getcomments(self._fn)
-        return comment
-
-    def __init__(self, filterable, parameters, labels):
+    def __init__(self, function, parameters):
         super().__init__("call")
-        fn = filterable.obj
-        self._fn = fn
-        modname, qualname = _get_name_parts(filterable)
-        self._fqfn = FqFnName(modname, qualname)
-
-        fntype = filterable.fntype
-        self.static = fntype in FnType.STATIC | FnType.CLASS | FnType.MODULE
+        self._function = function
         self.receiver = None
-        if fntype in FnType.CLASS | FnType.INSTANCE:
+        if function.fntype in FnType.CLASS | FnType.INSTANCE:
             self.receiver = parameters[0]
             parameters = parameters[1:]
         self.parameters = parameters
-        self.labels = labels
-        self.auxtype = None
-        if fntype & FnType.GET:
-            self.auxtype = "get"
-        elif fntype & FnType.SET:
-            self.auxtype = "set"
-        elif fntype & FnType.DEL:
-            self.auxtype = "del"
+
+    @property
+    def function(self):
+        return self._function
+
+    # The attributes of the function that are recorded on the event, too
+
+    @property
+    def defined_class(self):
+        return self._function.defined_class
+
+    @property
+    def method_id(self):
+        return self._function.method_id
+
+    @property
+    def path(self):
+        return self._function.path
+
+    @property
+    def lineno(self):
+        return self._function.lineno
+
+    @property
+    def static(self):
+        return self._function.static
+
+    @property
+    def auxtype(self):
+        return self._function.auxtype
+
+    @property
+    def labels(self):
+        return self._function.labels
 
     def to_dict(self, attrs=None):
         ret = super().to_dict()  # get the attrs defined in __slots__
-        if "labels" in ret:
-            del ret["labels"]  # labels should only appear in the classmap
-
-        # update with the computed properties
+        # update with the function's
         ret.update(
-            super().to_dict(attrs=["defined_class", "method_id", "path", "lineno"])
+            super().to_dict(
+                attrs=["defined_class", "method_id", "path", "lineno", "static", "auxtype"]
+            )
         )
-
         return ret
 
 
