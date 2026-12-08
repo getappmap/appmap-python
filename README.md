@@ -69,6 +69,9 @@ projects that use `appmap` may also need an unmodified version of `wrapt` (e.g. 
 
 To update `wrapt`, use `tox` (described below) to run the `vendoring` environment.
 
+The vendored copy isn't modified. Where the agent needs its wrappers to behave differently, it
+subclasses them, in `_appmap/wrappers.py`.
+
 ## Linting
 [pylint](https://www.pylint.org/) for linting:
 

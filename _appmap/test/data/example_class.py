@@ -5,7 +5,7 @@ and called. Used for testing appmap instrumentation.
 
 import time
 from functools import lru_cache, wraps
-from typing import NoReturn
+from typing import NoReturn, Protocol
 
 import appmap
 
@@ -121,3 +121,23 @@ class ExampleClass(Super, ClassMethodMixin):
 
 def modfunc():
     return "Hello world!"
+
+
+# The same function under other names, each instrumented separately
+modfunc_alias = modfunc
+
+
+class Aliases:
+    static_alias = staticmethod(modfunc)
+
+
+class Greeting(Protocol):
+    def greeting(self) -> str:
+        return "Hello"
+
+    def greet(self, name: str) -> str:
+        return f"Hello, {name}"
+
+
+class Greeter(Greeting):
+    pass

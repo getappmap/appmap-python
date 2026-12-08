@@ -1,28 +1,16 @@
-import os
-import sys
+"""Core object proxy and function wrapper implementations."""
+
 import functools
-import operator
-import weakref
 import inspect
-from itertools import chain
+import math
+import operator
+import sys
 import types
 
-PY2 = sys.version_info[0] == 2
+from .exceptions import WrapperNotInitializedError
 
-if PY2:
-    string_types = basestring,
-else:
-    string_types = str,
 
-def with_metaclass(meta, *bases):
-    """Create a base class with a metaclass."""
-    return meta("NewBase", bases, {})
-
-def slots(obj):
-    return chain.from_iterable(getattr(cls, '__slots__', [])
-                               for cls in type(obj).__mro__)
-
-class _ObjectProxyMethods(object):
+class _ObjectProxyMethods:
 
     # We use properties to override the values of __module__ and
     # __doc__. If we add these in ObjectProxy, the derived class
@@ -32,6 +20,13 @@ class _ObjectProxyMethods(object):
     # that, we copy the properties into the derived class type itself
     # via a meta class. In that way the properties will always take
     # precedence.
+    #
+    # Note that because these properties end up in the class __dict__,
+    # type-level access (e.g. ObjectProxy.__module__) would return the
+    # property object rather than a string, since CPython's
+    # type.__module__ getter does a raw dict lookup without invoking the
+    # descriptor protocol. The metaclass has its own __module__ and
+    # __doc__ properties to handle type-level access correctly.
 
     @property
     def __module__(self):
@@ -41,6 +36,10 @@ class _ObjectProxyMethods(object):
     def __module__(self, value):
         self.__wrapped__.__module__ = value
 
+    @__module__.deleter
+    def __module__(self):
+        del self.__wrapped__.__module__
+
     @property
     def __doc__(self):
         return self.__wrapped__.__doc__
@@ -48,6 +47,10 @@ class _ObjectProxyMethods(object):
     @__doc__.setter
     def __doc__(self, value):
         self.__wrapped__.__doc__ = value
+
+    @__doc__.deleter
+    def __doc__(self):
+        del self.__wrapped__.__doc__
 
     # We similar use a property for __dict__. We need __dict__ to be
     # explicit to ensure that vars() works as expected.
@@ -65,40 +68,248 @@ class _ObjectProxyMethods(object):
     def __weakref__(self):
         return self.__wrapped__.__weakref__
 
+
+class _ObjectProxyDictBase:
+    """Base class whose sole purpose is to provide a ``getset_descriptor``
+    for ``__dict__`` that is valid for all ``ObjectProxy`` subclasses.
+    The metaclass installs this descriptor as ``__self_dict__`` so that
+    the real instance dictionary of the proxy can always be accessed,
+    even though ``ObjectProxy`` replaces ``__dict__`` with a property
+    that delegates to the wrapped object."""
+
+    pass
+
+
+_REAL_DICT_DESCRIPTOR = type.__dict__["__dict__"].__get__(_ObjectProxyDictBase)[
+    "__dict__"
+]
+
+
+def _get_self_dict(self):
+    return _REAL_DICT_DESCRIPTOR.__get__(self)
+
+
+# Wrapping the descriptor in a read-only property ensures that
+# ``proxy.__self_dict__ = value`` raises AttributeError rather than
+# replacing the real instance dictionary (which would break the proxy).
+
+_SELF_DICT_PROPERTY = property(_get_self_dict)
+
+# The default __doc__ property which delegates to the wrapped object. A
+# derived class may define its own __doc__ descriptor in its class body
+# to take control of what __doc__ reports for its instances, and that is
+# preserved by the metaclass in place of this default.
+
+_DEFAULT_DOC_PROPERTY = vars(_ObjectProxyMethods)["__doc__"]
+
+
+def _is_doc_descriptor(entry):
+    # Every class carries a __doc__ entry in its dict, being the docstring
+    # or None when there is none. Only a descriptor is taken to be a
+    # deliberate override of the instance level __doc__ property.
+
+    if entry is None or isinstance(entry, str):
+        return False
+    return hasattr(type(entry), "__get__")
+
+
+def _inherited_doc_descriptor(bases):
+    # Find a custom __doc__ descriptor inherited from a base class. The
+    # search stops at the first class which holds the default delegating
+    # property, since a derived class of that should delegate as well. The
+    # C extension performs the equivalent walk of the MRO at the time
+    # __doc__ is accessed.
+
+    for base in bases:
+        for klass in base.__mro__:
+            entry = vars(klass).get("__doc__")
+            if entry is _DEFAULT_DOC_PROPERTY:
+                return None
+            if _is_doc_descriptor(entry):
+                return entry
+    return None
+
+
 class _ObjectProxyMetaType(type):
+    # Properties on the metaclass control type-level access to __module__
+    # and __doc__ (e.g. ObjectProxy.__module__). Without these, the
+    # instance-level properties copied from _ObjectProxyMethods into each
+    # class dict would shadow the string values that type.__new__ sets,
+    # causing type.__module__ to return a property object instead of a
+    # string. The metaclass properties read from internal keys where the
+    # real values are saved.
+
+    @property
+    def __module__(cls):
+        return cls.__dict__.get("_cls_real_module", "builtins")
+
+    @__module__.setter
+    def __module__(cls, value):
+        type.__setattr__(cls, "_cls_real_module", value)
+
+    @property
+    def __doc__(cls):
+        return cls.__dict__.get("_cls_real_doc")
+
+    @__doc__.setter
+    def __doc__(cls, value):
+        type.__setattr__(cls, "_cls_real_doc", value)
+
     def __new__(cls, name, bases, dictionary):
         # Copy our special properties into the class so that they
         # always take precedence over attributes of the same name added
         # during construction of a derived class. This is to save
         # duplicating the implementation for them in all derived classes.
+        #
+        # Because this overwrites the __module__ and __doc__ strings
+        # that would normally be in the class dict with property objects,
+        # we save the original values first and store them under internal
+        # keys. The metaclass properties above read from these keys to
+        # ensure type-level access (e.g. MyProxy.__module__) returns a
+        # string rather than a property object.
+
+        real_module = dictionary.get("__module__")
+        real_doc = dictionary.get("__doc__")
+
+        # If the subclass defines its own __dict__ property, preserve it
+        # rather than overwriting it with the default delegating property
+        # from _ObjectProxyMethods. When __dict__ is not explicitly
+        # defined in the class body, it will not be present in the
+        # dictionary at this point.
+
+        custom_dict = dictionary.get("__dict__")
+
+        # Similarly, if the subclass defines __doc__ as a descriptor rather
+        # than as a docstring, preserve it so the subclass controls what
+        # __doc__ reports for its instances. Such a descriptor is not the
+        # class docstring, so it is not recorded as one. A descriptor
+        # defined by a base class is inherited, as it would be for any
+        # class not using this metaclass, by copying it into the class
+        # dictionary where it takes precedence over the None or docstring
+        # entry the class body provides.
+
+        if _is_doc_descriptor(real_doc):
+            custom_doc = real_doc
+            real_doc = None
+        else:
+            custom_doc = _inherited_doc_descriptor(bases)
 
         dictionary.update(vars(_ObjectProxyMethods))
 
-        return type.__new__(cls, name, bases, dictionary)
+        if custom_dict is not None:
+            dictionary["__dict__"] = custom_dict
 
-class ObjectProxy(with_metaclass(_ObjectProxyMetaType)):
+        if custom_doc is not None:
+            dictionary["__doc__"] = custom_doc
 
-    __slots__ = ('__wrapped__',)
+        dictionary.setdefault("__self_dict__", _SELF_DICT_PROPERTY)
+
+        klass = type.__new__(cls, name, bases, dictionary)
+
+        if real_module is not None:
+            type.__setattr__(klass, "_cls_real_module", real_module)
+        if real_doc is not None:
+            type.__setattr__(klass, "_cls_real_doc", real_doc)
+
+        return klass
+
+
+def _unwrap_operand(other):
+    # When the other operand of a binary operator is itself a proxy, apply
+    # the operator to the two wrapped objects rather than passing the proxy
+    # through to the wrapped object's own operator method. This mirrors
+    # wrapt_unwrap_operand() in the C extension. Without it, a wrapped
+    # type which raises TypeError for an unrecognised operand, rather
+    # than returning NotImplemented, would never give the proxy on the
+    # right hand side the chance to unwrap itself via the reflected
+    # method, and Python would not see the real types of the operands
+    # when deciding whether the reflected method of a subclass on the
+    # right hand side takes priority. The real type is checked, and not
+    # __class__, which the proxy reports as that of the wrapped object.
+
+    if issubclass(type(other), ObjectProxy):
+        return other.__wrapped__
+    return other
+
+
+class ObjectProxy(_ObjectProxyDictBase, metaclass=_ObjectProxyMetaType):
+    """A transparent object proxy that delegates attribute access to a
+    wrapped object."""
+
+    @classmethod
+    def __class_getitem__(cls, item, /):
+        return types.GenericAlias(cls, item)
+
+    def __new__(cls, *args, **kwargs):
+        # Accept and ignore any arguments. A derived class which adds
+        # arguments to __init__() has the same arguments passed to
+        # __new__(), and a derived class which overrides __new__() may
+        # pass through whatever it was given, as it must when deriving
+        # from AutoObjectProxy which needs the wrapped object in __new__().
+        # Without this, once __new__() is overridden anywhere in the class
+        # hierarchy, the call falls through to object.__new__() which
+        # rejects extra arguments. The C extension already ignores the
+        # arguments in its tp_new slot, so this keeps the two consistent.
+
+        return super().__new__(cls)
 
     def __init__(self, wrapped):
-        object.__setattr__(self, '__wrapped__', wrapped)
+        """Create an object proxy around the given object."""
+
+        if wrapped is None:
+            try:
+                callback = object.__getattribute__(self, "__wrapped_factory__")
+            except AttributeError:
+                callback = None
+
+            if callback is not None:
+                # If wrapped is none and class has a __wrapped_factory__
+                # method, then we don't set __wrapped__ yet and instead will
+                # defer creation of the wrapped object until it is first
+                # needed.
+
+                pass
+
+            else:
+                object.__setattr__(self, "__wrapped__", wrapped)
+        else:
+            object.__setattr__(self, "__wrapped__", wrapped)
+
+        object.__setattr__(self, "__init_called__", True)
 
         # Python 3.2+ has the __qualname__ attribute, but it does not
         # allow it to be overridden using a property and it must instead
         # be an actual string object instead.
 
         try:
-            object.__setattr__(self, '__qualname__', wrapped.__qualname__)
+            object.__setattr__(self, "__qualname__", wrapped.__qualname__)
         except AttributeError:
             pass
 
         # Python 3.10 onwards also does not allow itself to be overridden
-        # using a property and it must instead be set explicitly.
+        # using a property and it must instead be set explicitly. Python
+        # 3.14 onwards uses deferred evaluation of annotations via the
+        # __annotate__ attribute, so we copy that instead to avoid
+        # triggering eager evaluation which can fail if names referenced
+        # in annotations have been shadowed.
 
-        try:
-            object.__setattr__(self, '__annotations__', wrapped.__annotations__)
-        except AttributeError:
-            pass
+        if sys.version_info >= (3, 14):
+            try:
+                object.__setattr__(self, "__annotate__", wrapped.__annotate__)
+            except AttributeError:
+                pass
+        else:
+            try:
+                object.__setattr__(self, "__annotations__", wrapped.__annotations__)
+            except AttributeError:
+                pass
+
+    @property
+    def __object_proxy__(self):
+        return ObjectProxy
+
+    def __self_setattr__(self, name, value):
+        object.__setattr__(self, name, value)
 
     @property
     def __name__(self):
@@ -122,26 +333,36 @@ class ObjectProxy(with_metaclass(_ObjectProxyMetaType)):
     def __str__(self):
         return str(self.__wrapped__)
 
-    if not PY2:
-        def __bytes__(self):
-            return bytes(self.__wrapped__)
+    def __bytes__(self):
+        return bytes(self.__wrapped__)
 
     def __repr__(self):
-        return '<{} at 0x{:x} for {} at 0x{:x}>'.format(
-                type(self).__name__, id(self),
-                type(self.__wrapped__).__name__,
-                id(self.__wrapped__))
+        return f"<{type(self).__name__} at 0x{id(self):x} for {type(self.__wrapped__).__name__} at 0x{id(self.__wrapped__):x}>"
+
+    def __format__(self, format_spec):
+        return format(self.__wrapped__, format_spec)
 
     def __reversed__(self):
         return reversed(self.__wrapped__)
 
-    if not PY2:
-        def __round__(self):
-            return round(self.__wrapped__)
+    def __round__(self, ndigits=None):
+        return round(self.__wrapped__, ndigits)
 
-    if sys.hexversion >= 0x03070000:
-        def __mro_entries__(self, bases):
-            return (self.__wrapped__,)
+    def __trunc__(self):
+        return math.trunc(self.__wrapped__)
+
+    def __floor__(self):
+        return math.floor(self.__wrapped__)
+
+    def __ceil__(self):
+        return math.ceil(self.__wrapped__)
+
+    def __mro_entries__(self, bases):
+        if not isinstance(self.__wrapped__, type) and hasattr(
+            self.__wrapped__, "__mro_entries__"
+        ):
+            return self.__wrapped__.__mro_entries__(bases)
+        return (self.__wrapped__,)
 
     def __lt__(self, other):
         return self.__wrapped__ < other
@@ -164,40 +385,59 @@ class ObjectProxy(with_metaclass(_ObjectProxyMetaType)):
     def __hash__(self):
         return hash(self.__wrapped__)
 
-    def __nonzero__(self):
-        return bool(self.__wrapped__)
-
     def __bool__(self):
         return bool(self.__wrapped__)
 
     def __setattr__(self, name, value):
-        if name.startswith('_self_'):
+        if name.startswith("_self_"):
             object.__setattr__(self, name, value)
 
-        elif name == '__wrapped__':
+        elif name == "__wrapped__":
             object.__setattr__(self, name, value)
-            try:
-                object.__delattr__(self, '__qualname__')
-            except AttributeError:
-                pass
-            try:
-                object.__setattr__(self, '__qualname__', value.__qualname__)
-            except AttributeError:
-                pass
-            try:
-                object.__delattr__(self, '__annotations__')
-            except AttributeError:
-                pass
-            try:
-                object.__setattr__(self, '__annotations__', value.__annotations__)
-            except AttributeError:
-                pass
 
-        elif name == '__qualname__':
+            try:
+                object.__delattr__(self, "__qualname__")
+            except AttributeError:
+                pass
+            try:
+                object.__setattr__(self, "__qualname__", value.__qualname__)
+            except AttributeError:
+                pass
+            if sys.version_info >= (3, 14):
+                try:
+                    object.__delattr__(self, "__annotate__")
+                except AttributeError:
+                    pass
+                try:
+                    object.__setattr__(self, "__annotate__", value.__annotate__)
+                except AttributeError:
+                    pass
+            else:
+                try:
+                    object.__delattr__(self, "__annotations__")
+                except AttributeError:
+                    pass
+                try:
+                    object.__setattr__(self, "__annotations__", value.__annotations__)
+                except AttributeError:
+                    pass
+
+            __wrapped_setattr_fixups__ = getattr(
+                self, "__wrapped_setattr_fixups__", None
+            )
+
+            if __wrapped_setattr_fixups__ is not None:
+                __wrapped_setattr_fixups__()
+
+        elif name == "__qualname__":
             setattr(self.__wrapped__, name, value)
             object.__setattr__(self, name, value)
 
-        elif name == '__annotations__':
+        elif name == "__annotations__":
+            setattr(self.__wrapped__, name, value)
+            object.__setattr__(self, name, value)
+
+        elif name == "__annotate__":
             setattr(self.__wrapped__, name, value)
             object.__setattr__(self, name, value)
 
@@ -207,36 +447,67 @@ class ObjectProxy(with_metaclass(_ObjectProxyMetaType)):
         else:
             setattr(self.__wrapped__, name, value)
 
-    def __getattribute__(self, name):
-        try:
-            if name in chain(slots(self), ["__reduce__", "__reduce_ex__"]):
-                return super().__getattribute__(name)
-        except AttributeError:
-            pass
-
-        return self.__wrapped__.__getattribute__(name)
-
     def __getattr__(self, name):
-        # If we are being asked to lookup '__wrapped__' then the
-        # '__init__()' method cannot have been called.
+        # If we need to lookup `__wrapped__` then the `__init__()` method
+        # cannot have been called, or this is a lazy object proxy which is
+        # deferring creation of the wrapped object until it is first needed.
 
-        if name == '__wrapped__':
-            raise ValueError('wrapper has not been initialised')
+        if name == "__wrapped__":
+            # Note that we use existance of `__wrapped_factory__` to gate whether
+            # we can attempt to initialize the wrapped object lazily, but it is
+            # `__wrapped_get__` that we actually call to do the initialization.
+            # This is so that we can handle multithreading correctly by having
+            # `__wrapped_get__` use a lock to protect against multiple threads
+            # trying to initialize the wrapped object at the same time.
 
-        if name in slots(self):
-            return super().__getattr__(name)
+            try:
+                object.__getattribute__(self, "__wrapped_factory__")
+            except AttributeError:
+                pass
+            else:
+                return object.__getattribute__(self, "__wrapped_get__")()
+
+            # If __init__ was called but __wrapped__ is not set, the wrapper
+            # is in an inconsistent state. Raise WrapperNotInitializedError
+            # (a ValueError, not AttributeError) so it is not silently
+            # swallowed by hasattr/getattr patterns.
+
+            try:
+                object.__getattribute__(self, "__init_called__")
+            except AttributeError:
+                raise AttributeError(
+                    f"'{type(self).__name__}' object has no attribute " f"'__wrapped__'"
+                )
+
+            raise WrapperNotInitializedError(
+                "wrapper is in an inconsistent state: __wrapped__ is not set"
+            )
 
         return getattr(self.__wrapped__, name)
 
     def __delattr__(self, name):
-        if name.startswith('_self_'):
+        if name.startswith("_self_"):
             object.__delattr__(self, name)
 
-        elif name == '__wrapped__':
-            raise TypeError('__wrapped__ must be an object')
+        elif name == "__wrapped__":
+            raise TypeError("can't delete __wrapped__ attribute")
 
-        elif name == '__qualname__':
+        elif name == "__qualname__":
             object.__delattr__(self, name)
+            delattr(self.__wrapped__, name)
+
+        elif name == "__annotations__":
+            try:
+                object.__delattr__(self, name)
+            except AttributeError:
+                pass
+            delattr(self.__wrapped__, name)
+
+        elif name == "__annotate__":
+            try:
+                object.__delattr__(self, name)
+            except AttributeError:
+                pass
             delattr(self.__wrapped__, name)
 
         elif hasattr(type(self), name):
@@ -246,140 +517,204 @@ class ObjectProxy(with_metaclass(_ObjectProxyMetaType)):
             delattr(self.__wrapped__, name)
 
     def __add__(self, other):
+        other = _unwrap_operand(other)
         return self.__wrapped__ + other
 
     def __sub__(self, other):
+        other = _unwrap_operand(other)
         return self.__wrapped__ - other
 
     def __mul__(self, other):
+        other = _unwrap_operand(other)
         return self.__wrapped__ * other
 
-    def __div__(self, other):
-        return operator.div(self.__wrapped__, other)
-
     def __truediv__(self, other):
+        other = _unwrap_operand(other)
         return operator.truediv(self.__wrapped__, other)
 
     def __floordiv__(self, other):
+        other = _unwrap_operand(other)
         return self.__wrapped__ // other
 
     def __mod__(self, other):
+        other = _unwrap_operand(other)
         return self.__wrapped__ % other
 
     def __divmod__(self, other):
+        other = _unwrap_operand(other)
         return divmod(self.__wrapped__, other)
 
     def __pow__(self, other, *args):
+        other = _unwrap_operand(other)
         return pow(self.__wrapped__, other, *args)
 
     def __lshift__(self, other):
+        other = _unwrap_operand(other)
         return self.__wrapped__ << other
 
     def __rshift__(self, other):
+        other = _unwrap_operand(other)
         return self.__wrapped__ >> other
 
     def __and__(self, other):
+        other = _unwrap_operand(other)
         return self.__wrapped__ & other
 
     def __xor__(self, other):
+        other = _unwrap_operand(other)
         return self.__wrapped__ ^ other
 
     def __or__(self, other):
+        other = _unwrap_operand(other)
         return self.__wrapped__ | other
 
     def __radd__(self, other):
+        other = _unwrap_operand(other)
         return other + self.__wrapped__
 
     def __rsub__(self, other):
+        other = _unwrap_operand(other)
         return other - self.__wrapped__
 
     def __rmul__(self, other):
+        other = _unwrap_operand(other)
         return other * self.__wrapped__
 
-    def __rdiv__(self, other):
-        return operator.div(other, self.__wrapped__)
-
     def __rtruediv__(self, other):
+        other = _unwrap_operand(other)
         return operator.truediv(other, self.__wrapped__)
 
     def __rfloordiv__(self, other):
+        other = _unwrap_operand(other)
         return other // self.__wrapped__
 
     def __rmod__(self, other):
+        other = _unwrap_operand(other)
         return other % self.__wrapped__
 
     def __rdivmod__(self, other):
+        other = _unwrap_operand(other)
         return divmod(other, self.__wrapped__)
 
     def __rpow__(self, other, *args):
+        other = _unwrap_operand(other)
         return pow(other, self.__wrapped__, *args)
 
     def __rlshift__(self, other):
+        other = _unwrap_operand(other)
         return other << self.__wrapped__
 
     def __rrshift__(self, other):
+        other = _unwrap_operand(other)
         return other >> self.__wrapped__
 
     def __rand__(self, other):
+        other = _unwrap_operand(other)
         return other & self.__wrapped__
 
     def __rxor__(self, other):
+        other = _unwrap_operand(other)
         return other ^ self.__wrapped__
 
     def __ror__(self, other):
+        other = _unwrap_operand(other)
         return other | self.__wrapped__
 
     def __iadd__(self, other):
-        self.__wrapped__ += other
-        return self
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__iadd__"):
+            self.__wrapped__ += other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__ + other)
 
     def __isub__(self, other):
-        self.__wrapped__ -= other
-        return self
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__isub__"):
+            self.__wrapped__ -= other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__ - other)
 
     def __imul__(self, other):
-        self.__wrapped__ *= other
-        return self
-
-    def __idiv__(self, other):
-        self.__wrapped__ = operator.idiv(self.__wrapped__, other)
-        return self
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__imul__"):
+            self.__wrapped__ *= other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__ * other)
 
     def __itruediv__(self, other):
-        self.__wrapped__ = operator.itruediv(self.__wrapped__, other)
-        return self
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__itruediv__"):
+            self.__wrapped__ /= other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__ / other)
 
     def __ifloordiv__(self, other):
-        self.__wrapped__ //= other
-        return self
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__ifloordiv__"):
+            self.__wrapped__ //= other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__ // other)
 
     def __imod__(self, other):
-        self.__wrapped__ %= other
-        return self
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__imod__"):
+            self.__wrapped__ %= other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__ % other)
 
-    def __ipow__(self, other):
-        self.__wrapped__ **= other
-        return self
+    def __ipow__(self, other):  # type: ignore[misc]
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__ipow__"):
+            self.__wrapped__ **= other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__**other)
 
     def __ilshift__(self, other):
-        self.__wrapped__ <<= other
-        return self
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__ilshift__"):
+            self.__wrapped__ <<= other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__ << other)
 
     def __irshift__(self, other):
-        self.__wrapped__ >>= other
-        return self
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__irshift__"):
+            self.__wrapped__ >>= other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__ >> other)
 
     def __iand__(self, other):
-        self.__wrapped__ &= other
-        return self
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__iand__"):
+            self.__wrapped__ &= other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__ & other)
 
     def __ixor__(self, other):
-        self.__wrapped__ ^= other
-        return self
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__ixor__"):
+            self.__wrapped__ ^= other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__ ^ other)
 
     def __ior__(self, other):
-        self.__wrapped__ |= other
-        return self
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__ior__"):
+            self.__wrapped__ |= other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__ | other)
 
     def __neg__(self):
         return -self.__wrapped__
@@ -396,23 +731,30 @@ class ObjectProxy(with_metaclass(_ObjectProxyMetaType)):
     def __int__(self):
         return int(self.__wrapped__)
 
-    def __long__(self):
-        return long(self.__wrapped__)
-
     def __float__(self):
         return float(self.__wrapped__)
 
     def __complex__(self):
         return complex(self.__wrapped__)
 
-    def __oct__(self):
-        return oct(self.__wrapped__)
-
-    def __hex__(self):
-        return hex(self.__wrapped__)
-
     def __index__(self):
         return operator.index(self.__wrapped__)
+
+    def __matmul__(self, other):
+        other = _unwrap_operand(other)
+        return self.__wrapped__ @ other
+
+    def __rmatmul__(self, other):
+        other = _unwrap_operand(other)
+        return other @ self.__wrapped__
+
+    def __imatmul__(self, other):
+        other = _unwrap_operand(other)
+        if hasattr(self.__wrapped__, "__imatmul__"):
+            self.__wrapped__ @= other
+            return self
+        else:
+            return self.__object_proxy__(self.__wrapped__ @ other)
 
     def __len__(self):
         return len(self.__wrapped__)
@@ -429,38 +771,39 @@ class ObjectProxy(with_metaclass(_ObjectProxyMetaType)):
     def __delitem__(self, key):
         del self.__wrapped__[key]
 
-    def __getslice__(self, i, j):
-        return self.__wrapped__[i:j]
-
-    def __setslice__(self, i, j, value):
-        self.__wrapped__[i:j] = value
-
-    def __delslice__(self, i, j):
-        del self.__wrapped__[i:j]
-
     def __enter__(self):
         return self.__wrapped__.__enter__()
 
     def __exit__(self, *args, **kwargs):
         return self.__wrapped__.__exit__(*args, **kwargs)
 
-    def __iter__(self):
-        return iter(self.__wrapped__)
+    def __aenter__(self):
+        return self.__wrapped__.__aenter__()
+
+    def __aexit__(self, *args, **kwargs):
+        return self.__wrapped__.__aexit__(*args, **kwargs)
 
     def __copy__(self):
-        raise NotImplementedError('object proxy must define __copy__()')
+        raise NotImplementedError("object proxy must define __copy__()")
 
     def __deepcopy__(self, memo):
-        raise NotImplementedError('object proxy must define __deepcopy__()')
+        raise NotImplementedError("object proxy must define __deepcopy__()")
 
     def __reduce__(self):
-        raise NotImplementedError(
-                'object proxy must define __reduce_ex__()')
+        raise NotImplementedError("object proxy must define __reduce__()")
 
-    def __reduce_ex__(self):
-        raise NotImplementedError("object proxy must define __reduce_ex__()")
+    def __instancecheck__(self, instance):
+        return isinstance(instance, self.__wrapped__)
+
+    def __subclasscheck__(self, subclass):
+        if hasattr(subclass, "__wrapped__"):
+            return issubclass(subclass.__wrapped__, self.__wrapped__)
+        else:
+            return issubclass(subclass, self.__wrapped__)
+
 
 class CallableObjectProxy(ObjectProxy):
+    """An object proxy for callable objects that also forwards calls."""
 
     def __call__(*args, **kwargs):
         def _unpack_self(self, *args):
@@ -470,34 +813,78 @@ class CallableObjectProxy(ObjectProxy):
 
         return self.__wrapped__(*args, **kwargs)
 
+
+class _PartialSignatureDescriptor:
+    """Descriptor providing the ``__signature__`` attribute of instances of
+    ``PartialCallableObjectProxy``.
+
+    The signature reported is that of the wrapped callable with the bound
+    positional and keyword arguments removed, matching what ``inspect``
+    reports for ``functools.partial``. It must be defined on the proxy type
+    itself, since attribute lookup on the proxy would otherwise be forwarded
+    to the wrapped callable, and ``inspect.signature()`` stops following
+    ``__wrapped__`` at the first object which has a ``__signature__``
+    attribute.
+
+    A plain property cannot be used because it would also be visible when
+    accessed on the class, and ``inspect.signature()`` applied to the class
+    itself would then fail on finding a property object rather than a
+    ``Signature``. Raising ``AttributeError`` on class access leaves the
+    signature of the class unchanged.
+    """
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            raise AttributeError("__signature__")
+
+        partial = functools.partial(
+            instance.__wrapped__, *instance._self_args, **instance._self_kwargs
+        )
+
+        return inspect.signature(partial)
+
+
 class PartialCallableObjectProxy(ObjectProxy):
-    __slots__ = ('_self_args', '_self_kwargs')
+    """A callable object proxy that supports partial application of arguments
+    and keywords.
+    """
+
+    __signature__ = _PartialSignatureDescriptor()
 
     def __init__(*args, **kwargs):
+        """Create a callable object proxy with partial application of the given
+        arguments and keywords. This behaves the same as `functools.partial`, but
+        implemented using the `ObjectProxy` class to provide better support for
+        introspection.
+        """
+
         def _unpack_self(self, *args):
             return self, args
 
         self, args = _unpack_self(*args)
 
         if len(args) < 1:
-            raise TypeError('partial type takes at least one argument')
+            raise TypeError("partial type takes at least one argument")
 
         wrapped, args = args[0], args[1:]
 
         if not callable(wrapped):
-            raise TypeError('the first argument must be callable')
+            raise TypeError("the first argument must be callable")
 
+        # Explicit class in super() is used because the proxy overrides
+        # __class__ and MRO-related methods to delegate to the wrapped
+        # object, which can interfere with bare super().
         super(PartialCallableObjectProxy, self).__init__(wrapped)
 
-        object.__setattr__(self, '_self_args', args)
-        object.__setattr__(self, '_self_kwargs', kwargs)
+        self._self_args = args
+        self._self_kwargs = kwargs
 
     def __call__(*args, **kwargs):
         def _unpack_self(self, *args):
             return self, args
 
         self, args = _unpack_self(*args)
-    
+
         _args = self._self_args + args
 
         _kwargs = dict(self._self_kwargs)
@@ -505,31 +892,23 @@ class PartialCallableObjectProxy(ObjectProxy):
 
         return self.__wrapped__(*_args, **_kwargs)
 
-def _unpickle_functionwrapper(modname, qualname):
-    """
-    Given the module name and qualname of a function, return a FunctionWrapper instance for it. This
-    simply imports the module, then fetches the appropriate function. Provided AppMap
-    instrumentation has been configured correctly when unpickling, the attribute for the function
-    will be a FunctionWrapper. If it hasn't been configured correctly, the attribute will simply be
-    the original function. (This means the application will function correctly, but no events will
-    get generated when the function is called.)
-    """
-    _, _, original = resolve_path(modname, qualname)
-
-    return original
-
 
 class _FunctionWrapperBase(ObjectProxy):
-    __slots__ = (
-        "_self_instance",
-        "_self_wrapper",
-        "_self_enabled",
-        "_self_binding",
-        "_self_parent",
-        "_appmap_instrumented",
-    )
 
-    def __init__(self, wrapped, instance, wrapper, enabled=None, binding="function", parent=None):
+    def __init__(
+        self,
+        wrapped,
+        instance,
+        wrapper,
+        enabled=None,
+        binding="callable",
+        parent=None,
+        owner=None,
+    ):
+
+        # Explicit class in super() is used because the proxy overrides
+        # __class__ and MRO-related methods to delegate to the wrapped
+        # object, which can interfere with bare super().
         super(_FunctionWrapperBase, self).__init__(wrapped)
 
         object.__setattr__(self, "_self_instance", instance)
@@ -537,61 +916,80 @@ class _FunctionWrapperBase(ObjectProxy):
         object.__setattr__(self, "_self_enabled", enabled)
         object.__setattr__(self, "_self_binding", binding)
         object.__setattr__(self, "_self_parent", parent)
-        object.__setattr__(self, "_appmap_instrumented", False)
+        object.__setattr__(self, "_self_owner", owner)
 
-    def __get__(self, instance, owner):
-        # This method is actually doing double duty for both unbound and
-        # bound derived wrapper classes. It should possibly be broken up
-        # and the distinct functionality moved into the derived classes.
-        # Can't do that straight away due to some legacy code which is
-        # relying on it being here in this base class.
+    def __get__(self, instance, owner=None):
+        # This method handles both unbound and bound derived wrapper classes.
+        # It is kept in the base class as the amount of common code makes it
+        # impractical to split into the derived classes.
         #
-        # The distinguishing attribute which determines whether we are
-        # being called in an unbound or bound wrapper is the parent
-        # attribute. If binding has never occurred, then the parent will
-        # be None.
+        # The distinguishing attribute which determines whether we are being
+        # called in an unbound or bound wrapper is the parent attribute. If
+        # binding has never occurred, then the parent will be None.
         #
-        # First therefore, is if we are called in an unbound wrapper. In
-        # this case we perform the binding.
+        # First therefore, is if we are called in an unbound wrapper. In this
+        # case we perform the binding.
         #
-        # We have one special case to worry about here. This is where we
-        # are decorating a nested class. In this case the wrapped class
-        # would not have a __get__() method to call. In that case we
-        # simply return self.
+        # We have two special cases to worry about here. These are where we are
+        # decorating a class or builtin function as neither provide a __get__()
+        # method to call. In this case we simply return self.
         #
-        # Note that we otherwise still do binding even if instance is
-        # None and accessing an unbound instance method from a class.
-        # This is because we need to be able to later detect that
-        # specific case as we will need to extract the instance from the
-        # first argument of those passed in.
+        # Note that we otherwise still do binding even if instance is None and
+        # accessing an unbound instance method from a class. This is because we
+        # need to be able to later detect that specific case as we will need to
+        # extract the instance from the first argument of those passed in.
 
         if self._self_parent is None:
-            if not inspect.isclass(self.__wrapped__):
-                descriptor = self.__wrapped__.__get__(instance, owner)
-                return BoundFunctionWrapper(
-                    descriptor, instance,
-                    self._self_wrapper, self._self_enabled,
-                    self._self_binding, self)
+            # Technically can probably just check for existence of __get__ on
+            # the wrapped object, but this is more explicit.
 
-            return self
+            if self._self_binding == "builtin":
+                return self
 
-        # Now we have the case of binding occurring a second time on what
-        # was already a bound function. In this case we would usually
-        # return ourselves again. This mirrors what Python does.
+            if self._self_binding == "class":
+                return self
+
+            binder = getattr(self.__wrapped__, "__get__", None)
+
+            if binder is None:
+                return self
+
+            descriptor = binder(instance, owner)
+
+            return self.__bound_function_wrapper__(
+                descriptor,
+                instance,
+                self._self_wrapper,
+                self._self_enabled,
+                self._self_binding,
+                self,
+                owner,
+            )
+
+        # Now we have the case of binding occurring a second time on what was
+        # already a bound function. In this case we would usually return
+        # ourselves again. This mirrors what Python does.
         #
-        # The special case this time is where we were originally bound
-        # with an instance of None and we were likely an instance
-        # method. In that case we rebind against the original wrapped
-        # function from the parent again.
+        # The special case this time is where we were originally bound with an
+        # instance of None and we were likely an instance method. In that case
+        # we rebind against the original wrapped function from the parent again.
 
-        if self._self_instance is None and self._self_binding == 'function':
-            descriptor = self._self_parent.__wrapped__.__get__(
-                    instance, owner)
+        if self._self_instance is None and self._self_binding in (
+            "function",
+            "instancemethod",
+            "callable",
+        ):
+            descriptor = self._self_parent.__wrapped__.__get__(instance, owner)
 
-            return BoundFunctionWrapper(
-                descriptor, instance, self._self_wrapper,
-                self._self_enabled, self._self_binding,
-                self._self_parent)
+            return self._self_parent.__bound_function_wrapper__(
+                descriptor,
+                instance,
+                self._self_wrapper,
+                self._self_enabled,
+                self._self_binding,
+                self._self_parent,
+                owner,
+            )
 
         return self
 
@@ -618,12 +1016,16 @@ class _FunctionWrapperBase(ObjectProxy):
         # a function that was already bound to an instance. In that case
         # we want to extract the instance from the function and use it.
 
-        if self._self_binding in ('function', 'classmethod'):
+        if self._self_binding in (
+            "function",
+            "instancemethod",
+            "classmethod",
+            "callable",
+        ):
             if self._self_instance is None:
-                instance = getattr(self.__wrapped__, '__self__', None)
+                instance = getattr(self.__wrapped__, "__self__", None)
                 if instance is not None:
-                    return self._self_wrapper(self.__wrapped__, instance,
-                            args, kwargs)
+                    return self._self_wrapper(self.__wrapped__, instance, args, kwargs)
 
         # This is generally invoked when the wrapped function is being
         # called as a normal function and is not bound to a class as an
@@ -631,8 +1033,7 @@ class _FunctionWrapperBase(ObjectProxy):
         # wrapped function was a method, but this wrapper was in turn
         # wrapped using the staticmethod decorator.
 
-        return self._self_wrapper(self.__wrapped__, self._self_instance,
-                args, kwargs)
+        return self._self_wrapper(self.__wrapped__, self._self_instance, args, kwargs)
 
     def __set_name__(self, owner, name):
         # This is a special method use to supply information to
@@ -644,57 +1045,46 @@ class _FunctionWrapperBase(ObjectProxy):
         if hasattr(self.__wrapped__, "__set_name__"):
             self.__wrapped__.__set_name__(owner, name)
 
-    def __instancecheck__(self, instance):
-        # This is a special method used by isinstance() to make checks
-        # instance of the `__wrapped__`.
-        return isinstance(instance, self.__wrapped__)
 
-    def __subclasscheck__(self, subclass):
-        # This is a special method used by issubclass() to make checks
-        # about inheritance of classes. We need to upwrap any object
-        # proxy. Not wanting to add this to ObjectProxy as not sure of
-        # broader implications of doing that. Thus restrict to
-        # FunctionWrapper used by decorators.
-
-        if hasattr(subclass, "__wrapped__"):
-            return issubclass(subclass.__wrapped__, self.__wrapped__)
-        else:
-            return issubclass(subclass, self.__wrapped__)
-
-    # Implement this here, rather than in ObjectProxy, because _unpickle_functionwrapper will only
-    # create new instances of subclasses of _FunctionWrapperBase via the agent's import hooks.
-    def __reduce_ex__(self, _):
-        modname = self.__wrapped__.__module__
-        qualname = getattr(self.__wrapped__, "__qualname__", None)
-        if qualname is None:
-            qualname = self.__wrapped__.__name__
-
-        return (
-            _unpickle_functionwrapper,
-            (modname, qualname),
-        )
+_FUNCTION_WRAPPER_SLOTS = frozenset(
+    (
+        "_self_instance",
+        "_self_wrapper",
+        "_self_enabled",
+        "_self_binding",
+        "_self_parent",
+        "_self_owner",
+    )
+)
 
 
 class BoundFunctionWrapper(_FunctionWrapperBase):
+    """A wrapper for bound methods, classmethods, and staticmethods."""
 
-    def __new__(cls, *args, **kwargs):
-        # In addition to constructing a BoundFoundWrapper internally,
-        # we need to be able to handle being created as if we were an
-        # instance of types.BoundMethod. Creating and using a weakref
-        # to a bound function relies on being able to do this. Since a
-        # BFW stands in for just such a function, it must support it.
-        #
-        # Maybe there's a better way of distinguishing these two
-        # cases, but for now, use the number of arguments. When we're
-        # constructed with 2, return a types.BoundMethod. When we're
-        # constructed with more than 2, return an instance of
-        # BoundFunctionWrapper.
-        if len(args) == 2:
-            func = args[0]      # the function
-            obj = args[1]       # the object it's bound to
-            return types.MethodType(func, obj)
+    def __setattr__(self, name, value):
+        if name.startswith("_self_") and name not in _FUNCTION_WRAPPER_SLOTS:
+            if self._self_parent is not None:
+                object.__setattr__(self._self_parent, name, value)
+                return
+        super().__setattr__(name, value)
 
-        return super(BoundFunctionWrapper, cls).__new__(cls)
+    def __getattr__(self, name):
+        # This is only reached for _self_parent when that attribute was
+        # never set, which means __init__() was not called. It has to fail
+        # here, as the lookup of it below would otherwise come straight
+        # back in and recurse without end.
+
+        if name == "_self_parent":
+            raise AttributeError(
+                f"'{type(self).__name__}' object has no attribute '{name}'"
+            )
+
+        if self._self_parent is not None:
+            try:
+                return getattr(self._self_parent, name)
+            except AttributeError:
+                pass
+        return super().__getattr__(name)
 
     def __call__(*args, **kwargs):
         def _unpack_self(self, *args):
@@ -702,11 +1092,11 @@ class BoundFunctionWrapper(_FunctionWrapperBase):
 
         self, args = _unpack_self(*args)
 
-        # If enabled has been specified, then evaluate it at this point
-        # and if the wrapper is not to be executed, then simply return
-        # the bound function rather than a bound wrapper for the bound
-        # function. When evaluating enabled, if it is callable we call
-        # it, otherwise we evaluate it as a boolean.
+        # If enabled has been specified, then evaluate it at this point and if
+        # the wrapper is not to be executed, then simply return the bound
+        # function rather than a bound wrapper for the bound function. When
+        # evaluating enabled, if it is callable we call it, otherwise we
+        # evaluate it as a boolean.
 
         if self._self_enabled is not None:
             if callable(self._self_enabled):
@@ -715,28 +1105,37 @@ class BoundFunctionWrapper(_FunctionWrapperBase):
             elif not self._self_enabled:
                 return self.__wrapped__(*args, **kwargs)
 
-        # We need to do things different depending on whether we are
-        # likely wrapping an instance method vs a static method or class
-        # method.
+        # We need to do things different depending on whether we are likely
+        # wrapping an instance method vs a static method or class method.
 
-        if self._self_binding == 'function':
-            if self._self_instance is None:
+        if self._self_binding == "function":
+            if self._self_instance is None and args:
+                instance, newargs = args[0], args[1:]
+                if isinstance(instance, self._self_owner):
+                    wrapped = PartialCallableObjectProxy(self.__wrapped__, instance)
+                    return self._self_wrapper(wrapped, instance, newargs, kwargs)
+
+            return self._self_wrapper(
+                self.__wrapped__, self._self_instance, args, kwargs
+            )
+
+        elif self._self_binding == "callable":
+            if self._self_instance is None and args:
                 # This situation can occur where someone is calling the
-                # instancemethod via the class type and passing the instance
-                # as the first argument. We need to shift the args before
-                # making the call to the wrapper and effectively bind the
-                # instance to the wrapped function using a partial so the
-                # wrapper doesn't see anything as being different.
+                # instancemethod via the class type and passing the instance as
+                # the first argument. We need to shift the args before making
+                # the call to the wrapper and effectively bind the instance to
+                # the wrapped function using a partial so the wrapper doesn't
+                # see anything as being different.
 
-                if not args:
-                    raise TypeError('missing 1 required positional argument')
+                instance, newargs = args[0], args[1:]
+                if isinstance(instance, self._self_owner):
+                    wrapped = PartialCallableObjectProxy(self.__wrapped__, instance)
+                    return self._self_wrapper(wrapped, instance, newargs, kwargs)
 
-                instance, args = args[0], args[1:]
-                wrapped = PartialCallableObjectProxy(self.__wrapped__, instance)
-                return self._self_wrapper(wrapped, instance, args, kwargs)
-
-            return self._self_wrapper(self.__wrapped__, self._self_instance,
-                    args, kwargs)
+            return self._self_wrapper(
+                self.__wrapped__, self._self_instance, args, kwargs
+            )
 
         else:
             # As in this case we would be dealing with a classmethod or
@@ -752,25 +1151,32 @@ class BoundFunctionWrapper(_FunctionWrapperBase):
             # class type, as it reflects what they have available in the
             # decoratored function.
 
-            instance = getattr(self.__wrapped__, '__self__', None)
+            instance = getattr(self.__wrapped__, "__self__", None)
 
-            return self._self_wrapper(self.__wrapped__, instance, args,
-                    kwargs)
-
-    def __getattribute__(self, name):
-        if name == "__func__":
-            # The __func__ attribute of a bound method is the unbound method. The corresponding
-            # attribute of a BoundFunctionWrapper is the associated FunctionWrapper (saved in
-            # _self_parent when the BFW is created).
-            return self._self_parent
-
-        return super().__getattribute__(name)
+            return self._self_wrapper(self.__wrapped__, instance, args, kwargs)
 
 
 class FunctionWrapper(_FunctionWrapperBase):
+    """
+    A wrapper for callable objects that can be used to apply decorators to
+    functions, methods, classmethods, and staticmethods, or any other callable.
+    It handles binding and unbinding of methods, and allows for the wrapper to
+    be enabled or disabled.
+    """
+
     __bound_function_wrapper__ = BoundFunctionWrapper
 
     def __init__(self, wrapped, wrapper, enabled=None):
+        """
+        Initialize the `FunctionWrapper` with the `wrapped` callable, the
+        `wrapper` function, and an optional `enabled` argument. The `enabled`
+        argument can be a boolean or a callable that returns a boolean. When a
+        callable is provided, it will be called each time the wrapper is
+        invoked to determine if the wrapper function should be executed or
+        whether the wrapped function should be called directly. If `enabled`
+        is not provided, the wrapper is enabled by default.
+        """
+
         # What it is we are wrapping here could be anything. We need to
         # try and detect specific cases though. In particular, we need
         # to detect when we are given something that is a method of a
@@ -811,7 +1217,7 @@ class FunctionWrapper(_FunctionWrapperBase):
         #
         # 4. The wrapper is being applied when performing monkey
         # patching of an instance of a class. In this case binding will
-        # have been perfomed where the instance was not None.
+        # have been performed where the instance was not None.
         #
         # This case is a problem because we can no longer tell if the
         # method was a static method.
@@ -837,258 +1243,45 @@ class FunctionWrapper(_FunctionWrapperBase):
         # or patch it in the __dict__ of the class type.
         #
         # So to get the best outcome we can, whenever we aren't sure what
-        # it is, we label it as a 'function'. If it was already bound and
+        # it is, we label it as a 'callable'. If it was already bound and
         # that is rebound later, we assume that it will be an instance
-        # method and try an cope with the possibility that the 'self'
+        # method and try and cope with the possibility that the 'self'
         # argument it being passed as an explicit argument and shuffle
         # the arguments around to extract 'self' for use as the instance.
 
-        if isinstance(wrapped, classmethod):
-            binding = 'classmethod'
-
-        elif isinstance(wrapped, staticmethod):
-            binding = 'staticmethod'
-
-        elif hasattr(wrapped, '__self__'):
-            if inspect.isclass(wrapped.__self__):
-                binding = 'classmethod'
-            else:
-                binding = 'function'
-
-        else:
-            binding = 'function'
-
-        super(FunctionWrapper, self).__init__(wrapped, None, wrapper,
-                enabled, binding)
-
-try:
-    if not os.environ.get('WRAPT_DISABLE_EXTENSIONS'):
-        from ._wrappers import (ObjectProxy, CallableObjectProxy,
-            PartialCallableObjectProxy, FunctionWrapper,
-            BoundFunctionWrapper, _FunctionWrapperBase)
-except ImportError:
-    pass
-
-# Helper functions for applying wrappers to existing functions.
-
-def resolve_path(module, name):
-    if isinstance(module, string_types):
-        __import__(module)
-        module = sys.modules[module]
-
-    parent = module
-
-    path = name.split('.')
-    attribute = path[0]
-
-    # We can't just always use getattr() because in doing
-    # that on a class it will cause binding to occur which
-    # will complicate things later and cause some things not
-    # to work. For the case of a class we therefore access
-    # the __dict__ directly. To cope though with the wrong
-    # class being given to us, or a method being moved into
-    # a base class, we need to walk the class hierarchy to
-    # work out exactly which __dict__ the method was defined
-    # in, as accessing it from __dict__ will fail if it was
-    # not actually on the class given. Fallback to using
-    # getattr() if we can't find it. If it truly doesn't
-    # exist, then that will fail.
-
-    def lookup_attribute(parent, attribute):
-        if inspect.isclass(parent):
-            for cls in inspect.getmro(parent):
-                if attribute in vars(cls):
-                    return vars(cls)[attribute]
-            else:
-                return getattr(parent, attribute)
-        else:
-            return getattr(parent, attribute)
-
-    original = lookup_attribute(parent, attribute)
-
-    for attribute in path[1:]:
-        parent = original
-        original = lookup_attribute(parent, attribute)
-
-    return (parent, attribute, original)
-
-def apply_patch(parent, attribute, replacement):
-    setattr(parent, attribute, replacement)
-
-def wrap_object(module, name, factory, args=(), kwargs={}):
-    (parent, attribute, original) = resolve_path(module, name)
-    wrapper = factory(original, *args, **kwargs)
-    apply_patch(parent, attribute, wrapper)
-    return wrapper
-
-# Function for applying a proxy object to an attribute of a class
-# instance. The wrapper works by defining an attribute of the same name
-# on the class which is a descriptor and which intercepts access to the
-# instance attribute. Note that this cannot be used on attributes which
-# are themselves defined by a property object.
-
-class AttributeWrapper(object):
-
-    def __init__(self, attribute, factory, args, kwargs):
-        self.attribute = attribute
-        self.factory = factory
-        self.args = args
-        self.kwargs = kwargs
-
-    def __get__(self, instance, owner):
-        value = instance.__dict__[self.attribute]
-        return self.factory(value, *self.args, **self.kwargs)
-
-    def __set__(self, instance, value):
-        instance.__dict__[self.attribute] = value
-
-    def __delete__(self, instance):
-        del instance.__dict__[self.attribute]
-
-def wrap_object_attribute(module, name, factory, args=(), kwargs={}):
-    path, attribute = name.rsplit('.', 1)
-    parent = resolve_path(module, path)[2]
-    wrapper = AttributeWrapper(attribute, factory, args, kwargs)
-    apply_patch(parent, attribute, wrapper)
-    return wrapper
-
-# Functions for creating a simple decorator using a FunctionWrapper,
-# plus short cut functions for applying wrappers to functions. These are
-# for use when doing monkey patching. For a more featured way of
-# creating decorators see the decorator decorator instead.
-
-def function_wrapper(wrapper):
-    def _wrapper(wrapped, instance, args, kwargs):
-        target_wrapped = args[0]
-        if instance is None:
-            target_wrapper = wrapper
-        elif inspect.isclass(instance):
-            target_wrapper = wrapper.__get__(None, instance)
-        else:
-            target_wrapper = wrapper.__get__(instance, type(instance))
-        return FunctionWrapper(target_wrapped, target_wrapper)
-    return FunctionWrapper(wrapper, _wrapper)
-
-def wrap_function_wrapper(module, name, wrapper):
-    return wrap_object(module, name, FunctionWrapper, (wrapper,))
-
-def patch_function_wrapper(module, name):
-    def _wrapper(wrapper):
-        return wrap_object(module, name, FunctionWrapper, (wrapper,))
-    return _wrapper
-
-def transient_function_wrapper(module, name):
-    def _decorator(wrapper):
-        def _wrapper(wrapped, instance, args, kwargs):
-            target_wrapped = args[0]
-            if instance is None:
-                target_wrapper = wrapper
-            elif inspect.isclass(instance):
-                target_wrapper = wrapper.__get__(None, instance)
-            else:
-                target_wrapper = wrapper.__get__(instance, type(instance))
-            def _execute(wrapped, instance, args, kwargs):
-                (parent, attribute, original) = resolve_path(module, name)
-                replacement = FunctionWrapper(original, target_wrapper)
-                setattr(parent, attribute, replacement)
-                try:
-                    return wrapped(*args, **kwargs)
-                finally:
-                    setattr(parent, attribute, original)
-            return FunctionWrapper(target_wrapped, _execute)
-        return FunctionWrapper(wrapper, _wrapper)
-    return _decorator
-
-# A weak function proxy. This will work on instance methods, class
-# methods, static methods and regular functions. Special treatment is
-# needed for the method types because the bound method is effectively a
-# transient object and applying a weak reference to one will immediately
-# result in it being destroyed and the weakref callback called. The weak
-# reference is therefore applied to the instance the method is bound to
-# and the original function. The function is then rebound at the point
-# of a call via the weak function proxy.
-
-def _weak_function_proxy_callback(ref, proxy, callback):
-    if proxy._self_expired:
-        return
-
-    proxy._self_expired = True
-
-    # This could raise an exception. We let it propagate back and let
-    # the weakref.proxy() deal with it, at which point it generally
-    # prints out a short error message direct to stderr and keeps going.
-
-    if callback is not None:
-        callback(proxy)
-
-class WeakFunctionProxy(ObjectProxy):
-
-    __slots__ = ('_self_expired', '_self_instance')
-
-    def __init__(self, wrapped, callback=None):
-        # We need to determine if the wrapped function is actually a
-        # bound method. In the case of a bound method, we need to keep a
-        # reference to the original unbound function and the instance.
-        # This is necessary because if we hold a reference to the bound
-        # function, it will be the only reference and given it is a
-        # temporary object, it will almost immediately expire and
-        # the weakref callback triggered. So what is done is that we
-        # hold a reference to the instance and unbound function and
-        # when called bind the function to the instance once again and
-        # then call it. Note that we avoid using a nested function for
-        # the callback here so as not to cause any odd reference cycles.
-
-        _callback = callback and functools.partial(
-                _weak_function_proxy_callback, proxy=self,
-                callback=callback)
-
-        self._self_expired = False
+        binding = None
 
         if isinstance(wrapped, _FunctionWrapperBase):
-            self._self_instance = weakref.ref(wrapped._self_instance,
-                    _callback)
+            binding = wrapped._self_binding
 
-            if wrapped._self_parent is not None:
-                super(WeakFunctionProxy, self).__init__(
-                        weakref.proxy(wrapped._self_parent, _callback))
+        if not binding:
+            if inspect.isbuiltin(wrapped):
+                binding = "builtin"
+
+            elif inspect.isfunction(wrapped):
+                binding = "function"
+
+            elif inspect.isclass(wrapped):
+                binding = "class"
+
+            elif isinstance(wrapped, classmethod):
+                binding = "classmethod"
+
+            elif isinstance(wrapped, staticmethod):
+                binding = "staticmethod"
+
+            elif hasattr(wrapped, "__self__"):
+                if inspect.isclass(wrapped.__self__):
+                    binding = "classmethod"
+                elif inspect.ismethod(wrapped):
+                    binding = "instancemethod"
+                else:
+                    binding = "callable"
 
             else:
-                super(WeakFunctionProxy, self).__init__(
-                        weakref.proxy(wrapped, _callback))
+                binding = "callable"
 
-            return
-
-        try:
-            self._self_instance = weakref.ref(wrapped.__self__, _callback)
-
-            super(WeakFunctionProxy, self).__init__(
-                    weakref.proxy(wrapped.__func__, _callback))
-
-        except AttributeError:
-            self._self_instance = None
-
-            super(WeakFunctionProxy, self).__init__(
-                    weakref.proxy(wrapped, _callback))
-
-    def __call__(*args, **kwargs):
-        def _unpack_self(self, *args):
-            return self, args
-
-        self, args = _unpack_self(*args)
-
-        # We perform a boolean check here on the instance and wrapped
-        # function as that will trigger the reference error prior to
-        # calling if the reference had expired.
-
-        instance = self._self_instance and self._self_instance()
-        function = self.__wrapped__ and self.__wrapped__
-
-        # If the wrapped function was originally a bound function, for
-        # which we retained a reference to the instance and the unbound
-        # function we need to rebind the function and then call it. If
-        # not just called the wrapped function.
-
-        if instance is None:
-            return self.__wrapped__(*args, **kwargs)
-
-        return function.__get__(instance, type(instance))(*args, **kwargs)
+        # Explicit class in super() is used because the proxy overrides
+        # __class__ and MRO-related methods to delegate to the wrapped
+        # object, which can interfere with bare super().
+        super(FunctionWrapper, self).__init__(wrapped, None, wrapper, enabled, binding)

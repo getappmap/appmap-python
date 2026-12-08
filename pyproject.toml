@@ -144,5 +144,9 @@ patches-dir = "vendor/patches"
 
 [tool.vendoring.transformations]
 drop = [
+    # Only the pure-Python implementation is vendored
     "**/*.so",
+    "wrapt/_wrappers.c",
+    "*.dist-info",
+    "wrapt-stubs",
 ]

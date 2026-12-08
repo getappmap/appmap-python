@@ -268,16 +268,9 @@ class CallEvent(Event):
         # it doesn't unpack them.
         ret = []
 
-        # HACK: this is to detect cases when this is a method, yet the self
-        # parameter is None. Unfortunately wrapt tries to be too smart
-        # by separating the instance argument, and as a consequence
-        # we can't differentiate here between a function and a method
-        # bound to None. Thus we rely on 'self' being the conventional
-        # name for the self argument. This is usually correct but
-        # theoretically could be wrong with code that's off-style.
-        takes_self = params and params[0].name == "self"
-
-        if instance is not None or takes_self:
+        # wrapt passes the instance a method is called on separately. If there isn't one (e.g. the
+        # method is called through its class with something else as self), self is in args.
+        if instance is not None:
             args = [instance, *args]
         else:
             # we're popping the front repeatedly, lists are better at this
@@ -373,7 +366,7 @@ class CallEvent(Event):
         # parameters are from set_params: the receiver of a method is first, and arguments that
         # weren't passed are None.
         self.receiver = None
-        if fntype in FnType.CLASS | FnType.INSTANCE:
+        if parameters and fntype in FnType.CLASS | FnType.INSTANCE:
             self.receiver = parameters[0]
             parameters = parameters[1:]
         self.parameters = [p for p in parameters if p is not None]
