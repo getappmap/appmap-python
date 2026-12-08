@@ -526,7 +526,6 @@ class _FunctionWrapperBase(ObjectProxy):
         "_self_enabled",
         "_self_binding",
         "_self_parent",
-        "_bfws",
         "_appmap_instrumented",
     )
 
@@ -538,7 +537,6 @@ class _FunctionWrapperBase(ObjectProxy):
         object.__setattr__(self, "_self_enabled", enabled)
         object.__setattr__(self, "_self_binding", binding)
         object.__setattr__(self, "_self_parent", parent)
-        object.__setattr__(self, "_bfws", list())
         object.__setattr__(self, "_appmap_instrumented", False)
 
     def __get__(self, instance, owner):
@@ -570,12 +568,10 @@ class _FunctionWrapperBase(ObjectProxy):
         if self._self_parent is None:
             if not inspect.isclass(self.__wrapped__):
                 descriptor = self.__wrapped__.__get__(instance, owner)
-                ret = BoundFunctionWrapper(
+                return BoundFunctionWrapper(
                     descriptor, instance,
                     self._self_wrapper, self._self_enabled,
                     self._self_binding, self)
-                self._bfws.append(ret)
-                return ret
 
             return self
 
@@ -592,12 +588,10 @@ class _FunctionWrapperBase(ObjectProxy):
             descriptor = self._self_parent.__wrapped__.__get__(
                     instance, owner)
 
-            ret = BoundFunctionWrapper(
+            return BoundFunctionWrapper(
                 descriptor, instance, self._self_wrapper,
                 self._self_enabled, self._self_binding,
                 self._self_parent)
-            self._bfws.append(ret)
-            return ret
 
         return self
 

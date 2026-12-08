@@ -1,7 +1,10 @@
 """
 Test event functionality
 """
+import gc
 import re
+import weakref
+from contextlib import nullcontext
 from functools import partial
 from queue import Queue
 from threading import Thread
@@ -172,6 +175,19 @@ class TestEvents:
         call_event = r.events[0]
         # Parameter value should be the opaque object string
         assert "object at" in call_event.parameters[0]["value"]
+
+    @pytest.mark.parametrize("recording", [False, True])
+    def test_receivers_freed(self, recording):
+        """Calling an instrumented method doesn't keep the object it's called on alive."""
+        from example_class import ExampleClass  # pylint: disable=import-outside-toplevel
+
+        obj = ExampleClass()
+        ref = weakref.ref(obj)
+        with appmap.Recording() if recording else nullcontext():
+            obj.instance_method()
+        del obj
+        gc.collect()
+        assert ref() is None
 
     # There should be an exception return event generated even when the raised exception is a
     # BaseException.

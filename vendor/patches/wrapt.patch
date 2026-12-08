@@ -1,7 +1,7 @@
 From 03c559f90ee502dc6425d41be75f561e8ac7e85b Mon Sep 17 00:00:00 2001
 From: Alan Potter <alanjpotter@gmail.com>
 Date: Tue, 13 Apr 2021 06:43:00 -0400
-Subject: [PATCH 1/4] Add ObjectProxy.__getattribute__
+Subject: [PATCH 1/3] Add ObjectProxy.__getattribute__
 
 This allows access to attributes set on ObjectProxy itself, rather than
 always return the attribute of the proxied object.
@@ -136,81 +136,10 @@ index 48f334e..ffafedf 100644
 2.40.0
 
 
-From 5d888631313636563889572aa44c7ff033b52452 Mon Sep 17 00:00:00 2001
-From: Alan Potter <alanjpotter@gmail.com>
-Date: Thu, 29 Apr 2021 07:26:14 -0400
-Subject: [PATCH 2/4] Keep a reference to new BoundFunctionWrappers
-
-Keep a reference to any new BoundFunctionWrappers created by
-_FunctionWrapperBase. This keeps them from being immediately eligible
-for collection.
----
- wrapt/wrappers.py | 23 ++++++++++++++---------
- 1 file changed, 14 insertions(+), 9 deletions(-)
-
-diff --git a/vendor/_appmap/wrapt/wrappers.py b/vendor/_appmap/wrapt/wrappers.py
-index ffafedf..b4152e6 100644
---- a/vendor/_appmap/wrapt/wrappers.py
-+++ b/vendor/_appmap/wrapt/wrappers.py
-@@ -509,7 +509,7 @@ class PartialCallableObjectProxy(ObjectProxy):
- class _FunctionWrapperBase(ObjectProxy):
- 
-     __slots__ = ('_self_instance', '_self_wrapper', '_self_enabled',
--            '_self_binding', '_self_parent')
-+                 '_self_binding', '_self_parent', '_bfws')
- 
-     def __init__(self, wrapped, instance, wrapper, enabled=None,
-             binding='function', parent=None):
-@@ -521,6 +521,7 @@ class _FunctionWrapperBase(ObjectProxy):
-         object.__setattr__(self, '_self_enabled', enabled)
-         object.__setattr__(self, '_self_binding', binding)
-         object.__setattr__(self, '_self_parent', parent)
-+        object.__setattr__(self, '_bfws', list())
- 
-     def __get__(self, instance, owner):
-         # This method is actually doing double duty for both unbound and
-@@ -551,10 +552,12 @@ class _FunctionWrapperBase(ObjectProxy):
-         if self._self_parent is None:
-             if not inspect.isclass(self.__wrapped__):
-                 descriptor = self.__wrapped__.__get__(instance, owner)
--
--                return BoundFunctionWrapper(descriptor, instance,
--                        self._self_wrapper, self._self_enabled,
--                        self._self_binding, self)
-+                ret = BoundFunctionWrapper(
-+                    descriptor, instance,
-+                    self._self_wrapper, self._self_enabled,
-+                    self._self_binding, self)
-+                self._bfws.append(ret)
-+                return ret
- 
-             return self
- 
-@@ -571,10 +574,12 @@ class _FunctionWrapperBase(ObjectProxy):
-             descriptor = self._self_parent.__wrapped__.__get__(
-                     instance, owner)
- 
--            return BoundFunctionWrapper(
--                    descriptor, instance, self._self_wrapper,
--                    self._self_enabled, self._self_binding,
--                    self._self_parent)
-+            ret = BoundFunctionWrapper(
-+                descriptor, instance, self._self_wrapper,
-+                self._self_enabled, self._self_binding,
-+                self._self_parent)
-+            self._bfws.append(ret)
-+            return ret
- 
-         return self
- 
--- 
-2.40.0
-
-
 From 0b98ff82a051e886daf2d018bc6f657522a5b5b8 Mon Sep 17 00:00:00 2001
 From: Alan Potter <alanjpotter@gmail.com>
 Date: Thu, 22 Sep 2022 04:55:25 -0400
-Subject: [PATCH 3/4] Add FunctionWrapper.__reduce_ex__
+Subject: [PATCH 2/3] Add FunctionWrapper.__reduce_ex__
 
 Implement __reduce_ex__ in FunctionWrapper. Ensure that it will be
 called, rather than forwarded to the wrapped function. This allows a
@@ -253,7 +182,7 @@ index b4152e6..137220b 100644
 From dd1c07569dea572e3fee6afade0b9649cf31335b Mon Sep 17 00:00:00 2001
 From: Alan Potter <alanjpotter@gmail.com>
 Date: Tue, 6 Dec 2022 18:48:13 -0500
-Subject: [PATCH 4/4] fix: have __reduce_ex__ return qualname
+Subject: [PATCH 3/3] fix: have __reduce_ex__ return qualname
 
 Have FunctionWrapper.__reduce_ex__ return the wrapped function's
 qualname, instead of return a tuple (to create a new FunctionWrapper).
