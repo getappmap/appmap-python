@@ -255,6 +255,13 @@ class CallEvent(Event):
 
     @staticmethod
     def set_params(params, instance, args, kwargs, display_value=False):
+        """
+        Describe the arguments of a call, binding them to params like Python does.
+
+        Returns one entry for each of params, in the same order, so the receiver of a method is
+        first. A required parameter that wasn't passed (which makes the call raise TypeError) gets
+        None.
+        """
         # pylint: disable=too-many-branches
         # Note that set_params expects args and kwargs as a tuple and
         # dict, respectively. It operates on them as collections, so
@@ -291,7 +298,8 @@ class CallEvent(Event):
                 elif p.kind == "opt":
                     value = p.default
                 else:
-                    continue  # required argument missing
+                    ret.append(None)  # required argument missing
+                    continue
             elif p.kind in ("keyreq", "key"):
                 if p.name in kwargs:
                     value = kwargs[p.name]
@@ -299,7 +307,8 @@ class CallEvent(Event):
                 elif p.kind == "key":
                     value = p.default
                 else:
-                    continue  # required argument missing
+                    ret.append(None)  # required argument missing
+                    continue
             elif p.kind == "rest":
                 value = tuple(args)
             elif p.kind == "keyrest":
@@ -361,11 +370,13 @@ class CallEvent(Event):
 
         fntype = filterable.fntype
         self.static = fntype in FnType.STATIC | FnType.CLASS | FnType.MODULE
+        # parameters are from set_params: the receiver of a method is first, and arguments that
+        # weren't passed are None.
         self.receiver = None
         if fntype in FnType.CLASS | FnType.INSTANCE:
             self.receiver = parameters[0]
             parameters = parameters[1:]
-        self.parameters = parameters
+        self.parameters = [p for p in parameters if p is not None]
         self.labels = labels
         self.auxtype = None
         if fntype & FnType.GET:
