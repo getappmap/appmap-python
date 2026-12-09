@@ -45,12 +45,12 @@ class ClassEntry(ClassMapEntry):  # pylint: disable=too-few-public-methods
 
 
 class FuncEntry(ClassMapEntry):  # pylint: disable=too-few-public-methods
-    def __init__(self, e):
-        super().__init__(e.method_id, "function")
-        self.location = "%s:%s" % (e.path, e.lineno)
-        self.static = e.static
-        self.labels = e.labels
-        self.comment = e.comment
+    def __init__(self, function):
+        super().__init__(function.method_id, "function")
+        self.location = "%s:%s" % (function.path, function.lineno)
+        self.static = function.static
+        self.labels = function.labels
+        self.comment = function.comment
 
 
 def classmap(recording):
@@ -79,7 +79,7 @@ def classmap(recording):
             children = entry.children
 
             loc = "%s:%s" % (e.path, e.lineno)
-            children.setdefault(loc, FuncEntry(e))
+            children.setdefault(loc, FuncEntry(e.function))
         except AttributeError:
             # Event might not have a defined_class attribute;
             # SQL events for example are calls without it.

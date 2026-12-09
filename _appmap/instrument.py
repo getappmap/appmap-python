@@ -1,3 +1,4 @@
+import inspect
 import sys
 import time
 from collections import namedtuple
@@ -7,7 +8,7 @@ from . import event
 from .env import Env
 from .event import CallEvent
 from .recorder import Recorder, AppMapLimitExceeded
-from .utils import appmap_tls
+from .utils import FnType, appmap_tls
 
 logger = Env.current.getLogger(__name__)
 
@@ -119,19 +120,33 @@ def call_instrumented(f, instance, args, kwargs):
         raise
 
 
-def instrument(filterable):
-    """return an instrumented function"""
+def instrument(filterable, labels=None):
+    """
+    Return an instrumented function.
+
+    labels are the labels defined for the function in the configuration. They're added to the
+    function's own (from appmap.labels).
+    """
     logger.debug("hooking %s", filterable.fqname)
 
     # note this has to happen before CallEvent.make, which clears this attribute
-    has_labels = hasattr(filterable.obj, "_appmap_labels")
+    own_labels = getattr(filterable.obj, "_appmap_labels", None)
+    has_labels = labels is not None or own_labels is not None
+    # Without duplicates, in order
+    labels = tuple(dict.fromkeys((*(own_labels or ()), *(labels or ())))) or None
 
-    make_call_event = event.CallEvent.make(filterable)
+    make_call_event = event.CallEvent.make(filterable, labels)
     params = CallEvent.make_params(filterable)
 
     display_params = Env.current.display_params or (
         has_labels and Env.current.display_labeled_params
     )
+
+    # A module's function can be a bound method (e.g. random.choice is a method of a hidden
+    # Random). wrapt passes what it's bound to as the instance, but its signature doesn't have
+    # a parameter for it. (A function that's only made a method later, by assigning it to a
+    # class, does.)
+    already_bound = filterable.fntype == FnType.MODULE and inspect.ismethod(filterable.obj)
 
     # django depends on being able to find the cache_clear attribute
     # on functions. (You can see this by trying to map
@@ -145,7 +160,7 @@ def instrument(filterable):
                 wrapped, filterable.fntype, instrumented_fn, make_call_event, params,
                 display_params
             )
-            return call_instrumented(f, instance, args, kwargs)
+            return call_instrumented(f, None if already_bound else instance, args, kwargs)
 
     ret = instrumented_fn
     setattr(ret, "_appmap_instrumented", True)

@@ -24,6 +24,7 @@ from .event import (
     ReturnEvent,
     describe_value,
 )
+from .instrument import recording_disabled
 from .recorder import Recorder, ThreadRecorder
 from .utils import root_relative_path, scenario_filename
 
@@ -189,7 +190,10 @@ class AppmapMiddleware(ABC):
             rec = Recorder.get_global()
 
         if rec and rec.get_enabled():
-            start, call_event_id = self.before_request_main(rec, request)
+            # Getting the request parameters can call functions that get recorded (e.g. parsing
+            # a JSON body calls json.loads), but they're the agent's calls, not the app's.
+            with recording_disabled():
+                start, call_event_id = self.before_request_main(rec, request)
 
         return rec, start, call_event_id
 
