@@ -340,3 +340,18 @@ class TestSearchConfig:
         Config.current  # pylint: disable=pointless-statement
         # No default config since we specified APPMAP_CONFIG
         assert not Env.current.enabled
+
+    def test_config_discovery_without_git(self, tmp_path, monkeypatch):
+        wd = tmp_path / "project" / "p1"
+        wd.mkdir(parents=True)
+        monkeypatch.chdir(wd)
+
+        def missing_git(*args, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", "git")
+
+        monkeypatch.setattr("subprocess.check_output", missing_git)
+
+        # pylint: disable=protected-access
+        _appmap.initialize(cwd=wd)
+        assert not Config.current.file_present
+        assert Env.current.enabled
