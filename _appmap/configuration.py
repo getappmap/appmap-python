@@ -39,7 +39,10 @@ def default_app_name(rootdir):
 
 def _get_repo_root(rootdir):
     git = utils.git(cwd=str(rootdir))
-    repo_root = git("rev-parse --show-toplevel")
+    try:
+        repo_root = git("rev-parse --show-toplevel")
+    except FileNotFoundError:
+        return None
     if repo_root:
         return Path(repo_root)
     return None
